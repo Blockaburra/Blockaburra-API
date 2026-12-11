@@ -90,7 +90,7 @@ function matchRoute(method, path) {
     ["GET", /^\/api\/v1\/users\/profile$/, "v1profile", v1Profile],
     ["GET", /^\/api\/v1\/users\/getusername$/, "v1username", v1GetUsername],
     ["GET", /^\/api\/v1\/users\/getpfp$/, "v1pfp", v1Pfp],
-    ["GET", /^\/api\/v1\/users\/getMyFeed$/, "v1feed", (r,e,u,c)=>json({feed:[]},200,c)],
+    ["GET", /^\/api\/v1\/users\/getMyFeed$/, "v1feed", v1MyFeed],
     ["GET", /^\/api\/v1\/users\/getmessages$/, "v1msgs", (r,e,u,c)=>json({messages:[]},200,c)],
     ["POST", /^\/api\/v1\/users\/setpfp$/, "setpfp", v1SetPfp],
     ["POST", /^\/api\/v1\/users\/setpfpadmin$/, "setpfpadmin", v1SetPfpAdmin],
@@ -151,6 +151,18 @@ function matchRoute(method, path) {
     ["POST", /^\/api\/v1\/projects\/accesstoken$/, "accesstoken", v1ProjectAccessToken],
     ["POST", /^\/api\/v1\/users\/deleteownaccount$/, "deleteown", v1DeleteOwnAccount],
     ["GET", /^\/api\/v1\/admin\/errors$/, "adminerrors", v1AdminErrors],
+    // Batch 3: Blockaburra site content (broadcasts/news/changes/what's new)
+    ["GET", /^\/commits$/, "commits", v1Commits],
+    ["GET", /^\/updates$/, "updates", v1Updates],
+    ["GET", /^\/api\/v1\/content$/, "contentlist", v1ContentList],
+    ["GET", /^\/api\/v1\/content\/(broadcasts|news|changes|whatsnew)$/, "contenttype", v1ContentList],
+    ["GET", /^\/api\/v1\/admin\/content$/, "admincontentlist", v1AdminContentList],
+    ["POST", /^\/api\/v1\/admin\/content$/, "admincontentcreate", v1AdminContentCreate],
+    ["POST", /^\/api\/v1\/admin\/content\/update$/, "admincontentupdate", v1AdminContentUpdate],
+    ["POST", /^\/api\/v1\/admin\/content\/delete$/, "admincontentdelete", v1AdminContentDelete],
+    ["PATCH", /^\/api\/v1\/admin\/content\/(\d+)$/, "admincontentpatch", v1AdminContentUpdate],
+    ["PUT", /^\/api\/v1\/admin\/content\/(\d+)$/, "admincontentput", v1AdminContentUpdate],
+    ["DELETE", /^\/api\/v1\/admin\/content\/(\d+)$/, "admincontentdel", v1AdminContentDelete],
     ["GET", /^\/api\/v1\/admin\/export$/, "adminexport", v1AdminExport],
     ["GET", /^\/api\/v1\/studios\/list$/, "studiolist", v1StudioList],
     ["GET", /^\/api\/v1\/studios\/search$/, "studiosearch", v1StudioList],
@@ -1682,6 +1694,197 @@ async function v1Interaction(request, env, url, cors, [kind]) {
   if (existing) await env.DB.prepare(`DELETE FROM ${table} WHERE project_id=? AND user_id=?`).bind(pid, user.id).run();
   else await env.DB.prepare(`INSERT OR IGNORE INTO ${table} (project_id,user_id) VALUES (?,?)`).bind(pid, user.id).run();
   return json({ ok: true, active: !existing }, 200, cors);
+}
+
+
+// ---------- batch 3: site content (broadcasts/news/changes/what's new) ----------
+// One table, `type` distinguishes: broadcast | news | change | whatsnew.
+// Public reads only return published, currently-active rows. All writes go
+// through requireAdmin(), which requires a signed-in admin OR mod
+// (is_admin=1 or is_mod=1) checked server-side against D1.
+const CONTENT_TYPES = ["broadcast", "news", "change", "whatsnew"];
+let contentTablesReady = false;
+async function ensureContentTables(env) {
+  if (contentTablesReady) return;
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS site_content (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    type TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    link_url TEXT NOT NULL DEFAULT '',
+    image_url TEXT NOT NULL DEFAULT '',
+    author_id INTEGER,
+    author_name TEXT NOT NULL DEFAULT 'Blockaburra',
+    published INTEGER NOT NULL DEFAULT 1,
+    starts_at TEXT,
+    expires_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`).run();
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_site_content_type ON site_content(type, published, created_at DESC)").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS site_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)").run();
+  // One-time genuine launch seed (flagged, so deleting it later sticks).
+  const seeded = await env.DB.prepare("SELECT value FROM site_settings WHERE key='content_seeded_v1'").first();
+  if (!seeded) {
+    const seed = [
+      ["change", "Blockaburra is live", "Blockaburra has launched: make block-based projects in the editor, share them, and remix with mates. Recent changes are now posted here by the Blockaburra team."],
+      ["whatsnew", "Welcome to Blockaburra!", "Blockaburra is a free, Aussie-flavoured home for block-based coding. Make projects, share them, and remix with mates."],
+      ["news", "Welcome to Blockaburra!", "Blockaburra is a free, Aussie-flavoured home for block-based coding. Make projects, share them, and remix with mates."],
+    ];
+    for (const [type, title, body] of seed)
+      await env.DB.prepare("INSERT INTO site_content (type,title,body,author_name,published) VALUES (?,?,?,'Blockaburra',1)").bind(type, title, body).run();
+    await env.DB.prepare("INSERT OR IGNORE INTO site_settings (key,value) VALUES ('content_seeded_v1','1')").run();
+  }
+  contentTablesReady = true;
+}
+function contentRow(r) {
+  return {
+    id: r.id, type: r.type, title: r.title || "", body: r.body || "",
+    link: r.link_url || "", link_url: r.link_url || "",
+    image: r.image_url || "", image_url: r.image_url || "",
+    author: r.author_name || "Blockaburra", authorName: r.author_name || "Blockaburra",
+    authorImage: `/api/v1/users/getpfp?username=${encodeURIComponent(r.author_name || "Blockaburra")}`,
+    published: Boolean(r.published), starts_at: r.starts_at || null, expires_at: r.expires_at || null,
+    created_at: r.created_at, updated_at: r.updated_at,
+    cleanContent: [r.title, r.body].filter(Boolean).join(" — "),
+  };
+}
+async function listContent(env, type, { publicOnly = true, limit = 50 } = {}) {
+  await ensureContentTables(env);
+  const now = new Date().toISOString();
+  let sql = "SELECT * FROM site_content WHERE type=?";
+  const binds = [type];
+  if (publicOnly) {
+    sql += " AND published=1 AND (starts_at IS NULL OR starts_at='' OR starts_at<=?) AND (expires_at IS NULL OR expires_at='' OR expires_at>?)";
+    binds.push(now, now);
+  }
+  sql += " ORDER BY created_at DESC, id DESC LIMIT ?";
+  binds.push(Math.min(Math.max(limit, 1), 100));
+  const { results } = await env.DB.prepare(sql).bind(...binds).all();
+  return results.map(contentRow);
+}
+function normaliseContentType(v) {
+  const t = String(v || "").toLowerCase();
+  if (t === "broadcasts") return "broadcast";
+  if (t === "changes" || t === "commit" || t === "commits") return "change";
+  if (t === "whats-new" || t === "whats_new" || t === "update" || t === "updates") return "whatsnew";
+  return CONTENT_TYPES.includes(t) ? t : null;
+}
+async function v1ContentList(request, env, url, cors, params) {
+  const type = normaliseContentType((params && params[0]) || url.searchParams.get("type") || "news");
+  if (!type) return json({ error: "InvalidContentType" }, 400, cors);
+  const items = await listContent(env, type);
+  return json({ items, [type]: items }, 200, cors);
+}
+// Recent changes: Blockaburra entries only (no GitHub/PenguinMod source).
+// Shape stays compatible with the old homepage commit list.
+async function v1Commits(request, env, url, cors) {
+  const items = await listContent(env, "change");
+  return json(items.map(i => ({
+    ...i,
+    html_url: i.link || "",
+    commit: { message: i.cleanContent, author: { name: i.author, date: i.created_at } },
+    author: { login: i.author, html_url: `/profile?user=${encodeURIComponent(i.author)}`, avatar_url: i.authorImage },
+  })), 200, cors);
+}
+// What's New: latest published entry (old homepage expected a single object).
+async function v1Updates(request, env, url, cors) {
+  const items = await listContent(env, "whatsnew");
+  const latest = items[0] || { title: "Welcome to Blockaburra!", body: "", cleanContent: "Welcome to Blockaburra!", authorName: "Blockaburra", authorImage: "", image: "" };
+  return json({ ...latest, items }, 200, cors);
+}
+// My Feed announcements: published broadcasts + news, newest first.
+async function v1MyFeed(request, env, url, cors) {
+  await ensureContentTables(env);
+  const now = new Date().toISOString();
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM site_content WHERE type IN ('broadcast','news') AND published=1
+      AND (starts_at IS NULL OR starts_at='' OR starts_at<=?)
+      AND (expires_at IS NULL OR expires_at='' OR expires_at>?)
+     ORDER BY created_at DESC, id DESC LIMIT 20`).bind(now, now).all();
+  const feed = results.map(r => {
+    const i = contentRow(r);
+    return {
+      id: i.id, type: "announcement", kind: i.type,
+      username: i.author,
+      data: { id: i.id, name: i.title, title: i.title, body: i.body, link: i.link, username: i.author },
+      title: i.title, body: i.body, link: i.link, created_at: i.created_at,
+    };
+  });
+  return json({ feed }, 200, cors);
+}
+function cleanContentInput(body) {
+  const type = normaliseContentType(body && body.type);
+  if (!type) return null;
+  const link = cleanString(body.link ?? body.link_url, 500);
+  const image = cleanString(body.image ?? body.image_url, 500);
+  // Only http(s) or site-relative links/images; never javascript: etc.
+  const safeUrl = (u) => (!u || u.startsWith("/") || /^https?:\/\//i.test(u)) ? u : "";
+  const dateOrNull = (v) => {
+    const s = cleanString(v, 40);
+    if (!s) return null;
+    const d = new Date(s);
+    return isNaN(d) ? null : d.toISOString();
+  };
+  return {
+    type,
+    title: cleanString(body.title, 200),
+    body: cleanString(body.body, 5000),
+    link_url: safeUrl(link),
+    image_url: safeUrl(image),
+    published: body.published === false || body.published === 0 ? 0 : 1,
+    starts_at: dateOrNull(body.starts_at),
+    expires_at: dateOrNull(body.expires_at),
+  };
+}
+async function v1AdminContentList(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  await ensureContentTables(env);
+  const type = normaliseContentType(url.searchParams.get("type") || "");
+  const { results } = type
+    ? await env.DB.prepare("SELECT * FROM site_content WHERE type=? ORDER BY created_at DESC, id DESC LIMIT 100").bind(type).all()
+    : await env.DB.prepare("SELECT * FROM site_content ORDER BY created_at DESC, id DESC LIMIT 200").all();
+  return json({ items: results.map(contentRow) }, 200, cors);
+}
+async function v1AdminContentCreate(request, env, url, cors) {
+  const { user, error } = await requireAdmin(request, env, cors); if (error) return error;
+  const input = cleanContentInput(await readJson(request));
+  if (!input) return json({ error: "InvalidContentType" }, 400, cors);
+  if (!input.title && !input.body) return json({ error: "TitleOrBodyRequired", message: "Give it a title or some text first." }, 400, cors);
+  await ensureContentTables(env);
+  const res = await env.DB.prepare(
+    `INSERT INTO site_content (type,title,body,link_url,image_url,author_id,author_name,published,starts_at,expires_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?)`)
+    .bind(input.type, input.title, input.body, input.link_url, input.image_url, user.id, user.username, input.published, input.starts_at, input.expires_at).run();
+  const row = await env.DB.prepare("SELECT * FROM site_content WHERE id=?").bind(res.meta.last_row_id).first();
+  return json({ ok: true, item: contentRow(row) }, 201, cors);
+}
+async function v1AdminContentUpdate(request, env, url, cors, params) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const id = Number((params && params[0]) || (body && body.id));
+  if (!id) return json({ error: "IdRequired" }, 400, cors);
+  await ensureContentTables(env);
+  const existing = await env.DB.prepare("SELECT * FROM site_content WHERE id=?").bind(id).first();
+  if (!existing) return json({ error: "ContentNotFound" }, 404, cors);
+  const input = cleanContentInput({ ...existing, link: existing.link_url, image: existing.image_url, ...body, type: (body && body.type) || existing.type });
+  if (!input) return json({ error: "InvalidContentType" }, 400, cors);
+  if (!input.title && !input.body) return json({ error: "TitleOrBodyRequired", message: "Give it a title or some text first." }, 400, cors);
+  await env.DB.prepare(
+    `UPDATE site_content SET type=?,title=?,body=?,link_url=?,image_url=?,published=?,starts_at=?,expires_at=?,updated_at=datetime('now') WHERE id=?`)
+    .bind(input.type, input.title, input.body, input.link_url, input.image_url, input.published, input.starts_at, input.expires_at, id).run();
+  const row = await env.DB.prepare("SELECT * FROM site_content WHERE id=?").bind(id).first();
+  return json({ ok: true, item: contentRow(row) }, 200, cors);
+}
+async function v1AdminContentDelete(request, env, url, cors, params) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const body = request.method === "DELETE" ? null : await readJson(request);
+  const id = Number((params && params[0]) || (body && body.id) || url.searchParams.get("id"));
+  if (!id) return json({ error: "IdRequired" }, 400, cors);
+  await ensureContentTables(env);
+  const res = await env.DB.prepare("DELETE FROM site_content WHERE id=?").bind(id).run();
+  if (!res.meta.changes) return json({ error: "ContentNotFound" }, 404, cors);
+  return json({ ok: true }, 200, cors);
 }
 
 // ---------- part 3: comments, download, studios, deletion, admin ----------
