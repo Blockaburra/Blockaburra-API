@@ -7,7 +7,8 @@ workers_dev = true
 [vars]
 # Exact frontend origin allowed to call the API with cookies.
 # Add the pages.dev origin here too while testing, comma-separated.
-ALLOWED_ORIGIN = "https://blockaburra.is-a.dev,https://blockaburra.pages.dev"
+ALLOWED_ORIGIN = "https://blockaburra.pages.dev,https://blockaburra.is-a.dev"
+HOME_ORIGIN = "https://blockaburra.pages.dev"
 # Backblaze B2 (non-secret values only)
 B2_BUCKET = "REPLACE_WITH_YOUR_B2_BUCKET"
 B2_ENDPOINT = "https://s3.REPLACE_WITH_REGION.backblazeb2.com"
@@ -16,6 +17,10 @@ B2_REGION = "REPLACE_WITH_REGION"
 # Secrets — do NOT put these here. Run:
 #   wrangler secret put B2_KEY_ID
 #   wrangler secret put B2_APPLICATION_KEY
+#   wrangler secret put TURNSTILE_SECRET
+#   wrangler secret put GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET
+#   wrangler secret put GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
+# OAuth callback: https://blockaburra-api.blockaburra.workers.dev/api/v1/users/oauthcallback?provider=github (or google)
 
 [[d1_databases]]
 binding = "DB"
