@@ -20,9 +20,11 @@ Home page: https://blockaburra.pages.dev
   (forked from PenguinMod-Home) can talk to this API instead of PenguinMod's
   servers
 
-Project file uploads to Backblaze B2 are stubbed for now
-(`POST /api/uploads/presign` returns 501); projects currently store metadata
-plus an optional project URL.
+Project files (pmp-protobuf data, costume/sound assets, thumbnails) are
+stored in a private Backblaze B2 bucket via its S3-compatible API (SigV4
+signing in the Worker); this Worker proxies all reads/writes after checking
+D1 metadata, so the bucket never needs to be public. Until the B2 secrets
+below are set, upload endpoints return `503 StorageNotConfigured`.
 
 ## Endpoints
 
@@ -44,7 +46,7 @@ plus an optional project URL.
 | POST | `/api/projects/:id/comments` | Add a comment (auth) |
 | POST | `/api/projects/:id/like` | Toggle like (auth) |
 | POST | `/api/projects/:id/favourite` | Toggle favourite (auth) |
-| POST | `/api/uploads/presign` | B2 upload presigning (stub, 501) |
+| POST | `/api/uploads/presign` | Not used; uploads go through `/api/v1/projects/uploadProject` |
 
 ### Home-page compatible API (`/api/v1`)
 
@@ -52,6 +54,12 @@ plus an optional project URL.
 - `GET /api/v1/projects/getprojects`, `searchprojects`,
   `getprojectsbyauthor`, `searchusers`, `getremixes`, `getproject`
 - `GET /api/v1/projects/canuploadprojects`, `canviewprojects`
+- `POST /api/v1/projects/uploadProject` (multipart: title/instructions/notes/
+  remix/private + `jsonFile` protobuf + `assets[]` + `thumbnail`, auth, 5 MB cap)
+- `POST /api/v1/projects/updateProject`, `hardDeleteProject` (owner/admin)
+- `GET /api/v1/projects/getproject?requestType=metadata|thumbnail|protobuf`
+- `GET /api/v1/projects/getprojectwrapper`, `getmyprojects`, `asset/<id>_<name>`,
+  `backupassetget?asset_name=<id>_<name>`
 - `GET /api/v1/misc/getStats`
 - `POST /api/v1/users/createAccount`, `passwordlogin`, `logout`
 - `GET /api/v1/users/userfromcode`, `extrainfostatus`, `userexists`,
@@ -92,13 +100,17 @@ You need a free Cloudflare account and [Wrangler](https://developers.cloudflare.
 
 6. Check it: open `https://<your-worker>.workers.dev/api/health`.
 
-Optional Backblaze B2 settings live in `wrangler.toml` vars (`B2_BUCKET`,
-`B2_ENDPOINT`, `B2_REGION`). Keys are secrets — never commit them:
+Backblaze B2 project storage: create a **private** bucket, then an
+application key restricted to that bucket with read/write access. Add all
+five values as Worker secrets (Cloudflare dashboard → Workers →
+blockaburra-api → Settings → Variables and Secrets → Add → Secret), never
+in git or chat:
 
-```sh
-wrangler secret put B2_KEY_ID
-wrangler secret put B2_APPLICATION_KEY
-```
+- `B2_KEY_ID` and `B2_APPLICATION_KEY` — from the restricted app key
+- `B2_BUCKET` — bucket name
+- `B2_ENDPOINT` — the bucket's S3 endpoint, e.g.
+  `https://s3.us-west-004.backblazeb2.com`
+- `B2_REGION` — matching region, e.g. `us-west-004`
 
 ## Attribution and licences
 

@@ -3,8 +3,12 @@
 //
 // Required binding: DB (D1)
 // Vars: ALLOWED_ORIGIN (e.g. https://blockaburra.is-a.dev)
-// Optional B2 vars: B2_BUCKET, B2_ENDPOINT, B2_REGION
-// Optional B2 secrets (wrangler secret put): B2_KEY_ID, B2_APPLICATION_KEY
+// Project storage: Backblaze B2 via its S3-compatible API (SigV4, below).
+// Worker secrets (dashboard or wrangler secret put, never git):
+//   B2_KEY_ID, B2_APPLICATION_KEY, B2_BUCKET, B2_ENDPOINT, B2_REGION
+// B2_ENDPOINT looks like https://s3.us-west-004.backblazeb2.com and
+// B2_REGION is the matching region, e.g. us-west-004. Bucket stays private;
+// this Worker proxies every read/write after checking D1 metadata.
 
 const SESSION_COOKIE = "blockaburra_session";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
@@ -57,10 +61,18 @@ function matchRoute(method, path) {
     ["GET", /^\/api\/v1\/projects\/searchprojects$/, "v1search", (r,e,u,c)=>v1ProjectList(r,e,u,c)],
     ["GET", /^\/api\/v1\/projects\/getprojectsbyauthor$/, "v1byauthor", (r,e,u,c)=>v1ProjectList(r,e,u,c)],
     ["GET", /^\/api\/v1\/projects\/searchusers$/, "v1searchusers", v1SearchUsers],
-    ["GET", /^\/api\/v1\/projects\/getremixes$/, "v1remixes", (r,e,u,c)=>json([],200,c)],
-    ["GET", /^\/api\/v1\/projects\/canuploadprojects$/, "canupload", (r,e,u,c)=>json({canUpload:true},200,c)],
+    ["GET", /^\/api\/v1\/projects\/getremixes$/, "v1remixes", v1Remixes],
+    ["GET", /^\/api\/v1\/projects\/canuploadprojects$/, "canupload", (r,e,u,c)=>json({canUpload:b2Configured(e),storageConfigured:b2Configured(e)},200,c)],
     ["GET", /^\/api\/v1\/projects\/canviewprojects$/, "canview", (r,e,u,c)=>json({viewing:true},200,c)],
     ["GET", /^\/api\/v1\/projects\/getproject$/, "v1getproject", v1GetProject],
+    ["GET", /^\/api\/v1\/projects\/getProject$/, "v1getproject2", v1GetProject],
+    ["POST", /^\/api\/v1\/projects\/uploadProject$/, "v1upload", v1UploadProject],
+    ["POST", /^\/api\/v1\/projects\/updateProject$/, "v1update", v1UpdateProject],
+    ["GET", /^\/api\/v1\/projects\/getprojectwrapper$/, "v1wrapper", v1ProjectWrapper],
+    ["GET", /^\/api\/v1\/projects\/getmyprojects$/, "v1mine", v1MyProjects],
+    ["POST", /^\/api\/v1\/projects\/hardDeleteProject$/, "v1delete", v1DeleteProject],
+    ["GET", /^\/api\/v1\/projects\/asset\/(\d+)_(.+)$/, "v1asset", v1Asset],
+    ["GET", /^\/api\/v1\/projects\/backupassetget$/, "v1backupasset", v1BackupAsset],
     ["GET", /^\/api\/v1\/misc\/getStats$/, "stats", v1Stats],
     ["POST", /^\/api\/v1\/users\/createAccount$/, "v1create", v1CreateAccount],
     ["POST", /^\/api\/v1\/users\/passwordlogin$/, "v1login", v1PasswordLogin],
@@ -190,7 +202,7 @@ async function currentUser(request, env) {
   if (!token) return null;
   const tokenHash = await sha256Hex(token);
   const row = await env.DB.prepare(
-    `SELECT u.id, u.username, u.email, u.created_at
+    `SELECT u.id, u.username, u.email, u.created_at, u.is_admin
        FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ? AND s.expires_at > datetime('now')`
   ).bind(tokenHash).first();
@@ -434,31 +446,21 @@ async function toggleReaction(request, env, url, cors, [id], table) {
 async function presignUpload(request, env, url, cors) {
   const { error } = await requireUser(request, env, cors);
   if (error) return error;
-  const configured = env.B2_BUCKET && env.B2_ENDPOINT && env.B2_KEY_ID && env.B2_APPLICATION_KEY;
-  if (!configured) {
-    return json(
-      {
-        error: "Backblaze B2 uploads are not configured yet",
-        todo: "Set B2_BUCKET and B2_ENDPOINT vars, then add B2_KEY_ID and B2_APPLICATION_KEY with wrangler secret put.",
-      },
-      501,
-      cors
-    );
-  }
-  // TODO: implement AWS Signature Version 4 presigning for B2's S3-compatible API.
-  // Validate file name/type/size, generate a per-user object key, and return a
-  // short-lived PUT URL. Never return the B2 application key to the browser.
-  return json({ error: "B2 presigned uploads are stubbed in this starter" }, 501, cors);
+  if (!b2Configured(env)) return storageNotConfigured(cors);
+  return json({ error: "Use POST /api/v1/projects/uploadProject (multipart) - presigned uploads are not used" }, 501, cors);
 }
 
 // ---------- v1 home-compatible handlers ----------
 function v1ProjectShape(p) {
   return {
     id: p.id, title: p.title, name: p.title, description: p.description || "",
+    instructions: p.instructions || "", notes: p.notes || "",
     author: { id: p.user_id, username: p.author },
-    date: Date.parse(p.created_at.replace(" ", "T") + "Z") || 0,
-    lastUpdate: Date.parse(p.updated_at.replace(" ", "T") + "Z") || 0,
-    featured: false, loves: p.like_count || 0, votes: p.like_count || 0, views: 0,
+    date: Date.parse(String(p.created_at).replace(" ", "T") + "Z") || 0,
+    lastUpdate: Date.parse(String(p.updated_at).replace(" ", "T") + "Z") || 0,
+    featured: false, loves: p.like_count || 0, votes: p.like_count || 0, views: p.views || 0,
+    public: p.is_public === 1, private: p.is_public !== 1,
+    remix: p.remix_of || 0, softRejected: false, hardRejected: false,
   };
 }
 async function v1FetchProjects(env, { author = null, query = null, limit = 20, offset = 0 } = {}) {
@@ -490,12 +492,30 @@ async function v1SearchUsers(request, env, url, cors) {
   return json(results.map(u => ({ id: u.id, username: u.username, badges: [] })), 200, cors);
 }
 async function v1GetProject(request, env, url, cors) {
-  const id = Number(url.searchParams.get("projectID"));
-  if (url.searchParams.get("requestType") === "thumbnail") return v1Pfp(request, env, url, cors);
+  await ensureProjectColumns(env);
+  const id = Number(url.searchParams.get("projectID") || url.searchParams.get("projectId"));
+  const type = url.searchParams.get("requestType") || "metadata";
   const p = await env.DB.prepare(`SELECT p.*, u.username AS author,
     (SELECT COUNT(*) FROM likes l WHERE l.project_id=p.id) AS like_count
-    FROM projects p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.is_public=1`).bind(id).first();
+    FROM projects p JOIN users u ON u.id=p.user_id WHERE p.id=?`).bind(id).first();
   if (!p) return json({ error: "Project not found" }, 404, cors);
+  const user = await currentUser(request, env);
+  const canSee = p.is_public === 1 || (user && (user.id === p.user_id || user.is_admin));
+  if (!canSee) return json({ error: "Project not found" }, 404, cors);
+  if (type === "thumbnail") {
+    if (p.thumbnail_key && b2Configured(env)) {
+      const res = await b2Get(env, p.thumbnail_key);
+      if (res.ok) return new Response(res.body, { status: 200, headers: { "Content-Type": res.headers.get("Content-Type") || "image/png", "Cache-Control": "public, max-age=3600", ...cors } });
+    }
+    return v1Pfp(request, env, url, cors);
+  }
+  if (type === "protobuf" || type === "project") {
+    if (!p.storage_key) return json({ error: "Project file not found" }, 404, cors);
+    if (!b2Configured(env)) return storageNotConfigured(cors);
+    const res = await b2Get(env, p.storage_key);
+    if (!res.ok) return json({ error: "Project file not found" }, 404, cors);
+    return new Response(res.body, { status: 200, headers: { "Content-Type": "application/octet-stream", "Cache-Control": "no-store", ...cors } });
+  }
   return json(v1ProjectShape(p), 200, cors);
 }
 async function v1Stats(request, env, url, cors) {
@@ -558,6 +578,280 @@ async function v1GetUsername(request, env, url, cors) {
 function v1Pfp(request, env, url, cors) {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" rx="32" fill="#0f766e"/><text x="128" y="150" font-size="110" text-anchor="middle" fill="#fef3c7" font-family="sans-serif" font-weight="bold">B</text></svg>`;
   return new Response(svg, { status: 200, headers: { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400", ...cors } });
+}
+
+
+// ---------- project storage (Backblaze B2, S3-compatible, SigV4) ----------
+// Home upload format (projectapi.js): multipart title/instructions/notes/
+// remix/private + jsonFile (pmp-protobuf bytes) + assets[] (costume/sound
+// files named <md5>.<ext>) + thumbnail image. Editor loads protobuf from
+// getproject?requestType=protobuf and assets from .../projects/asset/<id>_<name>.
+const MAX_PROJECT_BYTES = 5000000; // matches PUBLIC_MAX_UPLOAD_SIZE intent (5 MB)
+const MAX_ASSET_COUNT = 500;
+
+function b2Configured(env) {
+  return ["B2_KEY_ID","B2_APPLICATION_KEY","B2_BUCKET","B2_ENDPOINT","B2_REGION"]
+    .every(k => typeof env[k] === "string" && env[k].trim() && !env[k].includes("REPLACE"));
+}
+function storageNotConfigured(cors) {
+  return json({ error: "StorageNotConfigured",
+    message: "Project storage is not set up yet. The site owner needs to add the Backblaze B2 secrets to the API Worker." }, 503, cors);
+}
+let projectColumnsReady = false;
+async function ensureProjectColumns(env) {
+  if (projectColumnsReady) return;
+  const { results } = await env.DB.prepare("PRAGMA table_info(projects)").all();
+  const have = new Set(results.map(r => r.name));
+  const wanted = {
+    instructions: "TEXT NOT NULL DEFAULT ''", notes: "TEXT NOT NULL DEFAULT ''",
+    remix_of: "INTEGER", storage_key: "TEXT", thumbnail_key: "TEXT",
+    assets_json: "TEXT NOT NULL DEFAULT '[]'", size_bytes: "INTEGER NOT NULL DEFAULT 0",
+    views: "INTEGER NOT NULL DEFAULT 0",
+  };
+  for (const [col, def] of Object.entries(wanted)) {
+    if (!have.has(col)) await env.DB.prepare(`ALTER TABLE projects ADD COLUMN ${col} ${def}`).run();
+  }
+  projectColumnsReady = true;
+}
+async function hmacBytes(keyBytes, msg) {
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, typeof msg === "string" ? new TextEncoder().encode(msg) : msg));
+}
+async function sha256HexBytes(bytes) {
+  return bytesToHex(await crypto.subtle.digest("SHA-256", bytes));
+}
+function encodeKey(key) { return key.split("/").map(encodeURIComponent).join("/"); }
+// One signed S3 request to B2. body: Uint8Array|null. Returns fetch Response.
+async function b2Request(env, method, key, body, contentType) {
+  const endpoint = env.B2_ENDPOINT.replace(/\/+$/, "");
+  const url = new URL(`${endpoint}/${encodeURIComponent(env.B2_BUCKET)}/${encodeKey(key)}`);
+  const now = new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  const dateStamp = amzDate.slice(0, 8);
+  const payloadHash = await sha256HexBytes(body || new Uint8Array(0));
+  const headers = { "x-amz-content-sha256": payloadHash, "x-amz-date": amzDate };
+  if (contentType) headers["Content-Type"] = contentType;
+  const signedHeaders = "host;x-amz-content-sha256;x-amz-date";
+  const canonical = [method, url.pathname, "", `host:${url.host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`, signedHeaders, payloadHash].join("\n");
+  const scope = `${dateStamp}/${env.B2_REGION}/s3/aws4_request`;
+  const toSign = ["AWS4-HMAC-SHA256", amzDate, scope, await sha256Hex(canonical)].join("\n");
+  let k = await hmacBytes(new TextEncoder().encode("AWS4" + env.B2_APPLICATION_KEY), dateStamp);
+  k = await hmacBytes(k, env.B2_REGION); k = await hmacBytes(k, "s3"); k = await hmacBytes(k, "aws4_request");
+  const signature = bytesToHex(await hmacBytes(k, toSign));
+  headers.Authorization = `AWS4-HMAC-SHA256 Credential=${env.B2_KEY_ID}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+  return fetch(url.toString(), { method, headers, body: body && body.length ? body : undefined });
+}
+async function b2Put(env, key, bytes, contentType) {
+  const res = await b2Request(env, "PUT", key, bytes, contentType || "application/octet-stream");
+  if (!res.ok) throw new Error(`B2 PUT ${key} failed: ${res.status}`);
+}
+function b2Get(env, key) { return b2Request(env, "GET", key, null); }
+async function b2Delete(env, key) { try { await b2Request(env, "DELETE", key, null); } catch {} }
+function safeAssetName(name) {
+  const base = String(name || "").split(/[\\/]/).pop();
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(base) && !base.includes("..") ? base : null;
+}
+function thumbExt(file) {
+  const t = (file && file.type) || "";
+  if (t.includes("png")) return "png"; if (t.includes("jpeg") || t.includes("jpg")) return "jpg";
+  if (t.includes("webp")) return "webp"; if (t.includes("gif")) return "gif"; if (t.includes("svg")) return "svg";
+  const m = String((file && file.name) || "").match(/\.(png|jpe?g|webp|gif|svg)$/i);
+  return m ? m[1].toLowerCase().replace("jpeg", "jpg") : "png";
+}
+// Parse + validate the multipart project payload shared by upload/update.
+async function readProjectForm(request) {
+  let form;
+  try { form = await request.formData(); } catch { return { error: "InvalidFormData", status: 400 }; }
+  const jsonFile = form.get("jsonFile");
+  const thumbnail = form.get("thumbnail");
+  const assetFiles = form.getAll("assets").filter(f => f && typeof f === "object" && "arrayBuffer" in f);
+  if (assetFiles.length > MAX_ASSET_COUNT) return { error: "TooManyAssets", status: 400 };
+  let total = 0;
+  const assets = [];
+  for (const f of assetFiles) {
+    const name = safeAssetName(f.name);
+    if (!name) return { error: "InvalidAssetName", status: 400 };
+    total += f.size;
+    assets.push({ name, file: f });
+  }
+  if (jsonFile && typeof jsonFile === "object") total += jsonFile.size || 0;
+  if (thumbnail && typeof thumbnail === "object") total += thumbnail.size || 0;
+  if (total > MAX_PROJECT_BYTES) return { error: "ProjectTooLarge", status: 413 };
+  return { form, jsonFile: (jsonFile && typeof jsonFile === "object" && jsonFile.size) ? jsonFile : null,
+           thumbnail: (thumbnail && typeof thumbnail === "object" && thumbnail.size) ? thumbnail : null,
+           assets, total };
+}
+async function storeProjectFiles(env, projectId, parsed, oldAssetNames = []) {
+  const storageKey = `projects/${projectId}/project.protobuf`;
+  const names = parsed.assets.map(a => a.name);
+  await b2Put(env, storageKey, new Uint8Array(await parsed.jsonFile.arrayBuffer()), "application/octet-stream");
+  for (const a of parsed.assets) {
+    await b2Put(env, `projects/${projectId}/assets/${a.name}`,
+      new Uint8Array(await a.file.arrayBuffer()), a.file.type || "application/octet-stream");
+  }
+  // Remove assets that existed before an update but are gone now.
+  for (const old of oldAssetNames) {
+    if (!names.includes(old)) await b2Delete(env, `projects/${projectId}/assets/${old}`);
+  }
+  let thumbnailKey = null;
+  if (parsed.thumbnail) {
+    thumbnailKey = `projects/${projectId}/thumbnail.${thumbExt(parsed.thumbnail)}`;
+    await b2Put(env, thumbnailKey, new Uint8Array(await parsed.thumbnail.arrayBuffer()),
+      parsed.thumbnail.type || "image/png");
+  }
+  return { storageKey, thumbnailKey, names };
+}
+async function deleteProjectFiles(env, p) {
+  if (!b2Configured(env)) return;
+  let names = []; try { names = JSON.parse(p.assets_json || "[]"); } catch {}
+  for (const n of names) await b2Delete(env, `projects/${p.id}/assets/${n}`);
+  if (p.storage_key) await b2Delete(env, p.storage_key);
+  if (p.thumbnail_key) await b2Delete(env, p.thumbnail_key);
+}
+async function v1UploadProject(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors);
+  if (error) return error;
+  if (!b2Configured(env)) return storageNotConfigured(cors);
+  await ensureProjectColumns(env);
+  const parsed = await readProjectForm(request);
+  if (parsed.error) return json({ error: parsed.error }, parsed.status, cors);
+  if (!parsed.jsonFile) return json({ error: "Missing json file, thumbnail, or assets" }, 400, cors);
+  const title = cleanString(parsed.form.get("title"), 120) || "Untitled project";
+  const instructions = cleanString(parsed.form.get("instructions"), 5000);
+  const notes = cleanString(parsed.form.get("notes"), 5000);
+  const remixRaw = Number(parsed.form.get("remix"));
+  const remix = Number.isInteger(remixRaw) && remixRaw > 0 ? remixRaw : null;
+  const isPublic = ["true","1"].includes(String(parsed.form.get("private")).toLowerCase()) ? 0 : 1;
+  const result = await env.DB.prepare(
+    `INSERT INTO projects (user_id,title,description,instructions,notes,remix_of,is_public,size_bytes)
+     VALUES (?,?,?,?,?,?,?,?)`)
+    .bind(user.id, title, instructions, instructions, notes, remix, isPublic, parsed.total).run();
+  const id = result.meta.last_row_id;
+  try {
+    const stored = await storeProjectFiles(env, id, parsed);
+    await env.DB.prepare("UPDATE projects SET storage_key=?, thumbnail_key=?, assets_json=? WHERE id=?")
+      .bind(stored.storageKey, stored.thumbnailKey, JSON.stringify(stored.names), id).run();
+  } catch (err) {
+    console.error(err);
+    await deleteProjectFiles(env, { id, storage_key: `projects/${id}/project.protobuf`,
+      thumbnail_key: parsed.thumbnail ? `projects/${id}/thumbnail.${thumbExt(parsed.thumbnail)}` : null,
+      assets_json: JSON.stringify(parsed.assets.map(a => a.name)) });
+    await env.DB.prepare("DELETE FROM projects WHERE id=?").bind(id).run();
+    return json({ error: "StorageError", message: "Uploading to project storage failed. Please try again." }, 502, cors);
+  }
+  return json({ id, ok: true }, 201, cors);
+}
+async function v1UpdateProject(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors);
+  if (error) return error;
+  await ensureProjectColumns(env);
+  const parsed = await readProjectForm(request);
+  if (parsed.error) return json({ error: parsed.error }, parsed.status, cors);
+  const id = Number(parsed.form.get("projectID"));
+  const p = await env.DB.prepare("SELECT * FROM projects WHERE id=?").bind(id).first();
+  if (!p || (p.user_id !== user.id && !user.is_admin)) return json({ error: "Project not found" }, 404, cors);
+  const title = cleanString(parsed.form.get("title"), 120) || p.title;
+  const instructions = parsed.form.get("instructions") === null ? (p.instructions || "") : cleanString(parsed.form.get("instructions"), 5000);
+  const notes = parsed.form.get("notes") === null ? (p.notes || "") : cleanString(parsed.form.get("notes"), 5000);
+  let { storage_key, thumbnail_key, assets_json, size_bytes } = p;
+  if (parsed.jsonFile || parsed.thumbnail) {
+    if (!b2Configured(env)) return storageNotConfigured(cors);
+    try {
+      if (parsed.jsonFile) {
+        let oldNames = []; try { oldNames = JSON.parse(p.assets_json || "[]"); } catch {}
+        const stored = await storeProjectFiles(env, id, parsed, oldNames);
+        storage_key = stored.storageKey; assets_json = JSON.stringify(stored.names);
+        if (stored.thumbnailKey) thumbnail_key = stored.thumbnailKey;
+        size_bytes = parsed.total;
+      } else if (parsed.thumbnail) {
+        thumbnail_key = `projects/${id}/thumbnail.${thumbExt(parsed.thumbnail)}`;
+        await b2Put(env, thumbnail_key, new Uint8Array(await parsed.thumbnail.arrayBuffer()),
+          parsed.thumbnail.type || "image/png");
+      }
+    } catch (err) {
+      console.error(err);
+      return json({ error: "StorageError", message: "Saving to project storage failed. Please try again." }, 502, cors);
+    }
+  }
+  await env.DB.prepare(`UPDATE projects SET title=?, description=?, instructions=?, notes=?,
+      storage_key=?, thumbnail_key=?, assets_json=?, size_bytes=?, updated_at=datetime('now') WHERE id=?`)
+    .bind(title, instructions, instructions, notes, storage_key, thumbnail_key, assets_json, size_bytes, id).run();
+  return json({ id, ok: true }, 200, cors);
+}
+async function visibleProject(request, env, id) {
+  await ensureProjectColumns(env);
+  const p = await env.DB.prepare("SELECT * FROM projects WHERE id=?").bind(Number(id)).first();
+  if (!p) return null;
+  if (p.is_public === 1) return p;
+  const user = await currentUser(request, env);
+  return user && (user.id === p.user_id || user.is_admin) ? p : null;
+}
+async function serveAsset(request, env, cors, projectId, rawName) {
+  const name = safeAssetName(decodeURIComponent(rawName || ""));
+  if (!name) return json({ error: "Asset not found" }, 404, cors);
+  const p = await visibleProject(request, env, projectId);
+  if (!p) return json({ error: "Asset not found" }, 404, cors);
+  if (!b2Configured(env)) return storageNotConfigured(cors);
+  const res = await b2Get(env, `projects/${p.id}/assets/${name}`);
+  if (!res.ok) return json({ error: "Asset not found" }, 404, cors);
+  return new Response(res.body, { status: 200, headers: {
+    "Content-Type": res.headers.get("Content-Type") || "application/octet-stream",
+    "Cache-Control": "public, max-age=86400, immutable", ...cors } });
+}
+function v1Asset(request, env, url, cors, [id, name]) { return serveAsset(request, env, cors, id, name); }
+function v1BackupAsset(request, env, url, cors) {
+  const m = String(url.searchParams.get("asset_name") || "").match(/^(\d+)_(.+)$/);
+  if (!m) return json({ error: "Asset not found" }, 404, cors);
+  return serveAsset(request, env, cors, m[1], m[2]);
+}
+async function v1ProjectWrapper(request, env, url, cors) {
+  const id = url.searchParams.get("projectId") || url.searchParams.get("projectID");
+  const p = await visibleProject(request, env, id);
+  if (!p || !p.storage_key) return json({ error: "Project not found" }, 404, cors);
+  if (!b2Configured(env)) return storageNotConfigured(cors);
+  const projRes = await b2Get(env, p.storage_key);
+  if (!projRes.ok) return json({ error: "Project file not found" }, 404, cors);
+  const projectBytes = [...new Uint8Array(await projRes.arrayBuffer())];
+  let names = []; try { names = JSON.parse(p.assets_json || "[]"); } catch {}
+  const assets = [];
+  for (const name of names) {
+    const r = await b2Get(env, `projects/${p.id}/assets/${name}`);
+    if (r.ok) assets.push({ id: name, buffer: { type: "Buffer", data: [...new Uint8Array(await r.arrayBuffer())] } });
+  }
+  return json({ project: { type: "Buffer", data: projectBytes }, assets }, 200, cors);
+}
+async function v1MyProjects(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors);
+  if (error) return error;
+  await ensureProjectColumns(env);
+  const page = Math.max(parseInt(url.searchParams.get("page") || "0", 10) || 0, 0);
+  const { results } = await env.DB.prepare(`SELECT p.*, u.username AS author,
+    (SELECT COUNT(*) FROM likes l WHERE l.project_id=p.id) AS like_count
+    FROM projects p JOIN users u ON u.id=p.user_id WHERE p.user_id=?
+    ORDER BY p.updated_at DESC LIMIT 20 OFFSET ?`).bind(user.id, page * 20).all();
+  return json(results.map(v1ProjectShape), 200, cors);
+}
+async function v1Remixes(request, env, url, cors) {
+  await ensureProjectColumns(env);
+  const id = Number(url.searchParams.get("projectID") || url.searchParams.get("projectId"));
+  const page = Math.max(parseInt(url.searchParams.get("page") || "0", 10) || 0, 0);
+  const { results } = await env.DB.prepare(`SELECT p.*, u.username AS author,
+    (SELECT COUNT(*) FROM likes l WHERE l.project_id=p.id) AS like_count
+    FROM projects p JOIN users u ON u.id=p.user_id WHERE p.is_public=1 AND p.remix_of=?
+    ORDER BY p.created_at DESC LIMIT 20 OFFSET ?`).bind(id, page * 20).all();
+  return json(results.map(v1ProjectShape), 200, cors);
+}
+async function v1DeleteProject(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors);
+  if (error) return error;
+  await ensureProjectColumns(env);
+  const body = await readJson(request);
+  const id = Number(body && (body.projectID ?? body.projectId ?? body.id));
+  const p = await env.DB.prepare("SELECT * FROM projects WHERE id=?").bind(id).first();
+  if (!p || (p.user_id !== user.id && !user.is_admin)) return json({ error: "Project not found" }, 404, cors);
+  await deleteProjectFiles(env, p);
+  await env.DB.prepare("DELETE FROM projects WHERE id=?").bind(id).run();
+  return json({ ok: true }, 200, cors);
 }
 
 // ---------- Turnstile + social sign-in (GitHub / Google / Scratch Auth) ----------

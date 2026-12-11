@@ -7,16 +7,16 @@ workers_dev = true
 [vars]
 # Exact frontend origin allowed to call the API with cookies.
 # Add the pages.dev origin here too while testing, comma-separated.
-ALLOWED_ORIGIN = "https://blockaburra.pages.dev,https://blockaburra.is-a.dev"
+ALLOWED_ORIGIN = "https://blockaburra.pages.dev,https://blockaburra.is-a.dev,https://blockaburra-editor.pages.dev"
 HOME_ORIGIN = "https://blockaburra.pages.dev"
-# Backblaze B2 (non-secret values only)
-B2_BUCKET = "REPLACE_WITH_YOUR_B2_BUCKET"
-B2_ENDPOINT = "https://s3.REPLACE_WITH_REGION.backblazeb2.com"
-B2_REGION = "REPLACE_WITH_REGION"
-
-# Secrets — do NOT put these here. Run:
-#   wrangler secret put B2_KEY_ID
-#   wrangler secret put B2_APPLICATION_KEY
+# Backblaze B2 project storage: ALL five values are Worker *secrets*
+# (Cloudflare dashboard > Workers > blockaburra-api > Settings >
+# Variables and Secrets, or `wrangler secret put <NAME>`). Never commit them:
+#   B2_KEY_ID, B2_APPLICATION_KEY  (app key restricted to the one bucket)
+#   B2_BUCKET                      (private bucket name)
+#   B2_ENDPOINT                    (e.g. https://s3.us-west-004.backblazeb2.com)
+#   B2_REGION                      (e.g. us-west-004)
+# Until all five are set, upload endpoints return 503 StorageNotConfigured.
 #   wrangler secret put TURNSTILE_SECRET
 #   wrangler secret put GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET
 #   wrangler secret put GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
