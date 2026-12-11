@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_salt TEXT NOT NULL,
   password_hash TEXT NOT NULL,
   is_admin INTEGER NOT NULL DEFAULT 0,
+  rank_level INTEGER NOT NULL DEFAULT 1, -- 0=New Chick, 1=Kookaburra; is_mod=Guard, is_admin=King Kookaburra
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -175,3 +176,7 @@ CREATE TABLE IF NOT EXISTS admin_audit_log (
 );
 -- users column added at runtime if missing: must_change_password
 -- (set when an admin resets a password to a temporary one).
+
+-- Badges: users.badges_json holds ids from the 21-badge catalogue in
+-- Blockaburra-Home src/resources/badges.js (API VALID_BADGES). The 14
+-- legacy-labelled badges were removed 2026-12-12 and are stripped on read.
