@@ -328,7 +328,7 @@ async function currentUser(request, env) {
          FROM sessions s JOIN users u ON u.id = s.user_id
         WHERE s.token_hash = ? AND s.expires_at > datetime('now')`
     ).bind(tokenHash).first();
-    if (row) return row;
+    if (row) { if (row.id === 1) row.is_admin = 1; return row; } // site owner (id 1) is always admin
   }
   // Short-lived, project-scoped access token (editor loading a private
   // project from a different origin). Only honoured via ?bauth= and the
@@ -342,12 +342,13 @@ async function currentUser(request, env) {
            FROM access_tokens a JOIN users u ON u.id = a.user_id
           WHERE a.token_hash = ? AND a.expires_at > ?`
       ).bind(await sha256Hex(bauth), new Date().toISOString()).first();
-      if (row) return row;
+      if (row) { if (row.id === 1) row.is_admin = 1; return row; }
     }
   } catch {}
   return null;
 }
 async function isBanned(env, userId) {
+  if (Number(userId) === 1) return false; // site owner can never be banned/suspended
   try {
     await ensureAccountColumns(env);
     const u = await env.DB.prepare("SELECT banned, unban_time FROM users WHERE id=?").bind(userId).first();
@@ -371,7 +372,7 @@ async function requireUser(request, env, cors) {
     const row = await env.DB.prepare("SELECT must_change_password FROM users WHERE id=?").bind(user.id).first();
     const path = new URL(request.url).pathname;
     const allowedWhileForced = /\/(changePassword|logout|userfromcode)$/.test(path) || path === "/api/auth/me";
-    if (row && row.must_change_password && !allowedWhileForced)
+    if (user.id !== 1 && row && row.must_change_password && !allowedWhileForced)
       return { error: json({ error: "PasswordChangeRequired", message: "An admin set a temporary password for you. Please change your password to continue." }, 403, cors) };
   } catch {}
   return { user };
@@ -822,11 +823,11 @@ async function v1UserFromCode(request, env, url, cors) {
   const { results } = await env.DB.prepare("SELECT provider FROM oauth_identities WHERE user_id=?").bind(user.id).all();
   const loginMethods = ["password", ...results.map(r => r.provider).filter(p => p !== "scratch")];
   const permissions = await effectivePermissions(env, full);
-  return json({ username: full.username, id: full.id, admin: Boolean(full.is_admin), approver: Boolean(full.is_admin || full.is_mod),
-    isAdmin: Boolean(full.is_admin), isMod: Boolean(full.is_mod), role: roleOf(full),
+  return json({ username: full.username, id: full.id, admin: isOwner(full) || Boolean(full.is_admin), approver: isOwner(full) || Boolean(full.is_admin || full.is_mod),
+    isAdmin: isOwner(full) || Boolean(full.is_admin), isMod: Boolean(full.is_mod), role: roleOf(full), ...ownerFields(full),
     permissions, panelAccess: permissions.length > 0,
-    mustChangePassword: Boolean(full.must_change_password),
-    ...rankFields(full), standing: full.banned ? 4 : 1, email: full.email,
+    mustChangePassword: isOwner(full) ? false : Boolean(full.must_change_password),
+    ...rankFields(full), standing: !isOwner(full) && full.banned ? 4 : 1, email: full.email,
     loginMethods, privateProfile: Boolean(full.private_profile), canFollowingSeeProfile: Boolean(full.can_following_see),
     bio: full.bio || "", badges: parseBadges(full), birthdayEntered: true, countryEntered: true, isEmailVerified: true }, 200, cors);
 }
@@ -851,11 +852,11 @@ async function v1Profile(request, env, url, cors) {
     followers, following: followingCount, isFollowing: following,
     private: Boolean(user.private_profile), privateProfile: Boolean(user.private_profile),
     canFollowingSeeProfile: Boolean(user.can_following_see),
-    admin: Boolean(user.is_admin), approver: Boolean(user.is_admin || user.is_mod),
-    isAdmin: Boolean(user.is_admin), isMod: Boolean(user.is_mod), role: roleOf(user), ...rankFields(user), canrankup: await canRankUp(env, user),
+    admin: isOwner(user) || Boolean(user.is_admin), approver: isOwner(user) || Boolean(user.is_admin || user.is_mod),
+    isAdmin: isOwner(user) || Boolean(user.is_admin), isMod: Boolean(user.is_mod), role: roleOf(user), ...ownerFields(user), ...rankFields(user), canrankup: await canRankUp(env, user),
     donator: parseBadges(user).includes("donator"),
     myFeaturedProject: user.featured_project || "", featuredProjectTitle: user.featured_title || "",
-    isIPBanned: false, permBanned: Boolean(user.banned), unbanTime: user.unban_time || 0, banReason: user.ban_reason || "",
+    isIPBanned: false, permBanned: !isOwner(user) && Boolean(user.banned), unbanTime: isOwner(user) ? 0 : user.unban_time || 0, banReason: isOwner(user) ? "" : user.ban_reason || "",
     joined: user.created_at }, 200, cors);
 }
 async function v1GetUsername(request, env, url, cors) {
@@ -1404,7 +1405,7 @@ const RANKS = {
 };
 function rankOfUser(user) {
   if (!user) return RANKS.member;
-  if (user.is_admin) return RANKS.admin;
+  if (user.id === 1 || user.is_admin) return RANKS.admin; // owner always King Kookaburra
   if (user.is_mod) return RANKS.mod;
   return Number(user.rank_level == null ? 1 : user.rank_level) === 0 ? RANKS.new : RANKS.member;
 }
@@ -1438,6 +1439,23 @@ async function v1RequestRankUp(request, env, url, cors) {
 // demoted, banned, deleted or have permissions revoked, so the site can
 // never be locked out of its own panel.
 const OWNER_USER_ID = 1;
+const OWNER_USERNAME = "Blockaburra"; // user #1; locked forever (see guardTarget)
+// The owner is identified by id (username renames of the owner are blocked
+// below, so id and username can never drift apart). Every permission, role,
+// rank and ban check treats the owner as full admin regardless of DB flags,
+// and every panel/API mutation targeting the owner is rejected 403 —
+// including attempts by other admins and by the owner account itself.
+// The owner can still change their own password, avatar, bio and email
+// through the normal account-settings endpoints.
+function isOwner(user) { return Boolean(user) && Number(user.id) === OWNER_USER_ID; }
+function ownerProtected(cors) {
+  return json({ error: "OwnerProtected", ownerLocked: true,
+    message: "The site owner account (Blockaburra) is locked with full access forever. It cannot be demoted, banned, suspended, deleted, renamed, have its rank or permissions changed, or have its password reset by anyone." }, 403, cors);
+}
+function ownerFields(user) {
+  const owner = isOwner(user);
+  return { isOwner: owner, ownerLocked: owner, fullAccess: owner };
+}
 const PERMISSION_CATALOGUE = [
   { id: "view_users", label: "View users", description: "Search and view user accounts in the panel." },
   { id: "edit_users", label: "Edit users", description: "Edit username, bio, email and reset avatars. Cannot edit admins unless you are an admin." },
@@ -1463,7 +1481,7 @@ const ALL_PERMISSIONS = PERMISSION_CATALOGUE.map(p => p.id);
 const MOD_PERMISSIONS = ["view_users", "edit_users", "ban_users", "manage_badges",
   "feature_projects", "delete_projects", "delete_comments", "manage_content",
   "manage_communities", "view_reports", "act_reports", "view_error_log", "view_audit_log"];
-function roleOf(user) { return user.is_admin ? "admin" : user.is_mod ? "mod" : "user"; }
+function roleOf(user) { return isOwner(user) || user.is_admin ? "admin" : user.is_mod ? "mod" : "user"; }
 function roleDefaults(user) {
   if (user.id === OWNER_USER_ID || user.is_admin) return [...ALL_PERMISSIONS];
   if (user.is_mod) return [...MOD_PERMISSIONS];
@@ -1471,7 +1489,15 @@ function roleDefaults(user) {
 }
 async function effectivePermissions(env, user) {
   await ensureAccountColumns(env);
-  if (user.id === OWNER_USER_ID) return [...ALL_PERMISSIONS];
+  if (isOwner(user)) {
+    // Self-heal the DB flags so the owner row itself can never drift into a
+    // demoted/banned state, whatever wrote to it.
+    if (user.is_admin === 0 || user.banned === 1 || user.must_change_password === 1) {
+      try { await env.DB.prepare("UPDATE users SET is_admin=1, is_mod=0, banned=0, ban_reason='', unban_time=0, must_change_password=0 WHERE id=?").bind(OWNER_USER_ID).run(); } catch {}
+      user.is_admin = 1; user.banned = 0; user.must_change_password = 0;
+    }
+    return [...ALL_PERMISSIONS];
+  }
   const set = new Set(roleDefaults(user));
   const { results } = await env.DB.prepare("SELECT permission, granted FROM user_permissions WHERE user_id=?").bind(user.id).all();
   for (const r of results) {
@@ -1534,15 +1560,17 @@ async function requireAdmin(request, env, cors) {
 // and nobody (except the owner themselves via normal account settings) can
 // touch the owner account through the panel.
 function guardTarget(actor, target, cors) {
-  if (target.id === OWNER_USER_ID && actor.id !== OWNER_USER_ID)
-    return json({ error: "OwnerProtected", message: "The site owner account cannot be changed from the panel." }, 403, cors);
+  // Owner: locked against EVERYONE via panel/API, including other admins
+  // and the owner account itself. (Self-service bio/avatar/password/email
+  // endpoints don't route through here, so those still work for the owner.)
+  if (isOwner(target)) return ownerProtected(cors);
   if (target.is_admin && !actor.is_admin)
     return json({ error: "AdminRequired", message: "Only admins can do that to an admin account." }, 403, cors);
   return null;
 }
 async function countEffectiveHolders(env, permission, excludeUserId = null) {
   const { results } = await env.DB.prepare(
-    `SELECT u.* FROM users u WHERE u.is_admin=1 OR u.is_mod=1 OR u.id IN (SELECT user_id FROM user_permissions WHERE permission=? AND granted=1)`)
+    `SELECT u.* FROM users u WHERE u.id=1 OR u.is_admin=1 OR u.is_mod=1 OR u.id IN (SELECT user_id FROM user_permissions WHERE permission=? AND granted=1)`)
     .bind(permission).all();
   let n = 0;
   for (const u of results) {
@@ -1648,6 +1676,7 @@ async function v1ChangePassword(request, env, url, cors) {
   return json({ ok: true, token }, 200, cors);
 }
 async function renameUser(env, userId, newName, cors) {
+  if (Number(userId) === OWNER_USER_ID) return ownerProtected(cors);
   if (!isValidUsername(newName)) return json({ error: "InvalidUsername" }, 400, cors);
   if (newName.toLowerCase() === "admin") return json({ error: "UsernameTaken" }, 409, cors);
   const taken = await env.DB.prepare("SELECT id FROM users WHERE username=? COLLATE NOCASE AND id<>?").bind(newName, userId).first();
@@ -1740,12 +1769,12 @@ async function v1SetFeatured(request, env, url, cors) {
 }
 async function v1GetAdmins(request, env, url, cors) {
   const { error } = await requirePermission(request, env, cors, "view_users"); if (error) return error;
-  const { results } = await env.DB.prepare("SELECT username FROM users WHERE is_admin=1 ORDER BY username").all();
+  const { results } = await env.DB.prepare("SELECT username FROM users WHERE is_admin=1 OR id=1 ORDER BY username").all();
   return json({ admins: results }, 200, cors);
 }
 async function v1GetMods(request, env, url, cors) {
   const { error } = await requirePermission(request, env, cors, "view_users"); if (error) return error;
-  const { results } = await env.DB.prepare("SELECT username FROM users WHERE is_mod=1 AND is_admin=0 ORDER BY username").all();
+  const { results } = await env.DB.prepare("SELECT username FROM users WHERE is_mod=1 AND is_admin=0 AND id<>1 ORDER BY username").all();
   return json({ mods: results }, 200, cors);
 }
 async function setUserRank(request, env, cors, body) {
@@ -1758,6 +1787,7 @@ async function setUserRank(request, env, cors, body) {
   if (!rankId) rankId = body && body.admin ? "admin" : body && (body.approver ?? body.mod) ? "mod" : "member";
   if (!RANKS[rankId]) return { error: json({ error: "UnknownRank", message: "Rank must be new, member, mod or admin." }, 400, cors) };
   const wantAdmin = rankId === "admin", wantMod = rankId === "mod";
+  if (isOwner(t)) return { error: ownerProtected(cors) };
   if (t.id === user.id) return { error: json({ error: "CannotChangeOwnRank", message: "You cannot change your own rank." }, 400, cors) };
   const guard = guardTarget(user, t, cors); if (guard) return { error: guard };
   if (!user.is_admin && (wantAdmin || t.is_admin))
@@ -1812,6 +1842,7 @@ async function v1Ban(request, env, url, cors) {
   const { user, error } = await requirePermission(request, env, cors, "ban_users"); if (error) return error;
   const body = await readJson(request); const t = await targetUser(env, body && body.target);
   if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (isOwner(t)) return ownerProtected(cors);
   if (t.id === user.id) return json({ error: "CannotBanSelf", message: "You cannot ban yourself." }, 400, cors);
   const guard = guardTarget(user, t, cors); if (guard) return guard;
   const banned = body.toggle === false || body.banned === false ? 0 : 1;
@@ -1827,6 +1858,7 @@ async function v1DeleteAccount(request, env, url, cors) {
   const { user, error } = await requirePermission(request, env, cors, "delete_users"); if (error) return error;
   const body = await readJson(request); const t = await targetUser(env, body && body.target);
   if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (isOwner(t)) return ownerProtected(cors);
   if (t.id === user.id) return json({ error: "CannotDeleteSelf", message: "You cannot delete your own account from the panel." }, 400, cors);
   const guard = guardTarget(user, t, cors); if (guard) return guard;
   if (t.is_admin) {
@@ -2267,6 +2299,7 @@ async function v1ProjectAccessToken(request, env, url, cors) {
   return json({ token, expiresInSeconds: 7200 }, 200, cors);
 }
 async function deleteUserCompletely(env, target) {
+  if (isOwner(target)) throw new Error("OwnerProtected: the site owner account can never be deleted");
   await ensureProjectColumns(env); await ensureAccountColumns(env); await ensurePart3Tables(env); await ensureAuthTables(env); await ensureCommunityTables(env);
   const { results: projects } = await env.DB.prepare("SELECT * FROM projects WHERE user_id=?").bind(target.id).all();
   for (const p of projects) await deleteProjectFiles(env, p);
@@ -2300,6 +2333,7 @@ async function deleteUserCompletely(env, target) {
 }
 async function v1DeleteOwnAccount(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  if (isOwner(user)) return ownerProtected(cors);
   if (user.is_admin) return json({ error: "AdminCannotDeleteSelf", message: "Admin accounts cannot delete themselves here. Ask another admin, or remove admin first." }, 400, cors);
   const body = await readJson(request);
   const password = body && typeof body.password === "string" ? body.password : "";
@@ -2343,18 +2377,18 @@ function pageParams(url, defaultSize = 25) {
 }
 async function v1MyPermissions(request, env, url, cors) {
   const { user, error } = await requirePermission(request, env, cors, null); if (error) return error;
-  return json({ username: user.username, id: user.id, role: roleOf(user), ...rankFields(user),
-    isAdmin: Boolean(user.is_admin), isMod: Boolean(user.is_mod),
+  return json({ username: user.username, id: user.id, role: roleOf(user), ...rankFields(user), ...ownerFields(user),
+    isAdmin: isOwner(user) || Boolean(user.is_admin), isMod: Boolean(user.is_mod),
     permissions: user.permissions, panelAccess: user.permissions.length > 0,
     catalogue: PERMISSION_CATALOGUE, modPermissions: MOD_PERMISSIONS }, 200, cors);
 }
 function adminUserShape(u, actor) {
   const canSeeEmail = actor.permissions.includes("edit_users") || actor.permissions.includes("export_data");
   return { id: u.id, username: u.username, email: canSeeEmail ? u.email : "",
-    role: roleOf(u), isAdmin: Boolean(u.is_admin), isMod: Boolean(u.is_mod), ...rankFields(u),
-    banned: Boolean(u.banned), banReason: u.ban_reason || "", unbanTime: u.unban_time || 0,
+    role: roleOf(u), isAdmin: isOwner(u) || Boolean(u.is_admin), isMod: Boolean(u.is_mod), ...ownerFields(u), ...rankFields(u),
+    banned: !isOwner(u) && Boolean(u.banned), banReason: isOwner(u) ? "" : u.ban_reason || "", unbanTime: isOwner(u) ? 0 : u.unban_time || 0,
     badges: parseBadges(u), bio: u.bio || "", joined: u.created_at,
-    projectCount: u.project_count ?? undefined, mustChangePassword: Boolean(u.must_change_password) };
+    projectCount: u.project_count ?? undefined, mustChangePassword: !isOwner(u) && Boolean(u.must_change_password) };
 }
 async function v1AdminUsers(request, env, url, cors) {
   const { user, error } = await requirePermission(request, env, cors, "view_users"); if (error) return error;
@@ -2365,10 +2399,10 @@ async function v1AdminUsers(request, env, url, cors) {
   const banned = url.searchParams.get("banned");
   let where = "WHERE 1=1"; const binds = [];
   if (q) { where += " AND (u.username LIKE ? ESCAPE '\\' OR u.email LIKE ? ESCAPE '\\')"; binds.push(`%${escapeLike(q)}%`, `%${escapeLike(q)}%`); }
-  if (role === "admin") where += " AND u.is_admin=1";
+  if (role === "admin") where += " AND (u.is_admin=1 OR u.id=1)";
   else if (role === "mod") where += " AND u.is_mod=1 AND u.is_admin=0";
-  else if (role === "user") where += " AND u.is_admin=0 AND u.is_mod=0";
-  if (banned === "1" || banned === "true") where += " AND u.banned=1";
+  else if (role === "user") where += " AND u.is_admin=0 AND u.is_mod=0 AND u.id<>1";
+  if (banned === "1" || banned === "true") where += " AND u.banned=1 AND u.id<>1";
   if (banned === "0" || banned === "false") where += " AND u.banned=0";
   const total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM users u ${where}`).bind(...binds).first()).n;
   const { results } = await env.DB.prepare(
@@ -2432,6 +2466,7 @@ async function v1AdminResetPassword(request, env, url, cors) {
   const body = await readJson(request);
   const t = await targetUser(env, body && body.target);
   if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (isOwner(t)) return ownerProtected(cors);
   if (t.id === user.id) return json({ error: "CannotResetOwnPassword", message: "Use Change password in Settings for your own account." }, 400, cors);
   const guard = guardTarget(user, t, cors); if (guard) return guard;
   let temp = typeof (body && body.temporaryPassword) === "string" ? body.temporaryPassword : "";
@@ -2451,8 +2486,9 @@ async function permissionStateFor(env, t) {
   const { results } = await env.DB.prepare("SELECT permission, granted FROM user_permissions WHERE user_id=?").bind(t.id).all();
   const overrides = {};
   for (const r of results) if (ALL_PERMISSIONS.includes(r.permission)) overrides[r.permission] = Boolean(r.granted);
-  return { username: t.username, id: t.id, role: roleOf(t), isAdmin: Boolean(t.is_admin), isMod: Boolean(t.is_mod),
-    roleDefaults: roleDefaults(t), overrides, effective: await effectivePermissions(env, t),
+  return { username: t.username, id: t.id, role: roleOf(t), isAdmin: isOwner(t) || Boolean(t.is_admin), isMod: Boolean(t.is_mod),
+    ...ownerFields(t),
+    roleDefaults: roleDefaults(t), overrides: isOwner(t) ? {} : overrides, effective: await effectivePermissions(env, t),
     catalogue: PERMISSION_CATALOGUE, modPermissions: MOD_PERMISSIONS };
 }
 async function v1AdminPermissionsGet(request, env, url, cors) {
@@ -2470,6 +2506,7 @@ async function v1AdminPermissionsSet(request, env, url, cors) {
   const body = await readJson(request);
   const t = await targetUser(env, body && body.target);
   if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (isOwner(t)) return ownerProtected(cors);
   if (t.id === user.id) return json({ error: "CannotChangeOwnPermissions", message: "You cannot change your own permissions." }, 400, cors);
   const guard = guardTarget(user, t, cors); if (guard) return guard;
   const wanted = body && body.permissions && typeof body.permissions === "object" ? body.permissions : null;
@@ -3077,11 +3114,15 @@ function communityMessageShape(r) {
 }
 async function v1CommunityMessages(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors); if (error) return error;
-  const ctx = await communityContext(request, env, cors, url.searchParams.get("communityId"), { user, member: true });
+  const ctx = await communityContext(request, env, cors,
+    url.searchParams.get("communityId") ?? url.searchParams.get("community_id") ?? url.searchParams.get("id"), { user, member: true });
   if (ctx.error) return ctx.error;
-  const channelId = Number(url.searchParams.get("channelId"));
-  const channel = await env.DB.prepare("SELECT * FROM community_channels WHERE id=? AND community_id=?").bind(channelId, ctx.community.id).first();
-  if (!channel) return json({ error: "ChannelNotFound" }, 404, cors);
+  let channelId = Number(url.searchParams.get("channelId") ?? url.searchParams.get("channel_id"));
+  let channel = channelId > 0
+    ? await env.DB.prepare("SELECT * FROM community_channels WHERE id=? AND community_id=?").bind(channelId, ctx.community.id).first()
+    : await env.DB.prepare("SELECT * FROM community_channels WHERE community_id=? ORDER BY id LIMIT 1").bind(ctx.community.id).first();
+  if (!channel) return json({ error: "ChannelNotFound", message: "That channel doesn't exist in this community." }, 404, cors);
+  channelId = channel.id;
   const after = Number(url.searchParams.get("after") || 0);
   const base = `SELECT msg.*, u.username AS author, m.role AS author_role FROM community_messages msg
     JOIN users u ON u.id=msg.user_id LEFT JOIN community_members m ON m.community_id=msg.community_id AND m.user_id=msg.user_id
@@ -3098,20 +3139,33 @@ async function v1CommunitySend(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors); if (error) return error;
   const limited = await rateLimit(request, env, cors, "community-chat", 20, 60, String(user.id)); if (limited) return limited;
   const body = await readJson(request);
-  const ctx = await communityContext(request, env, cors, body && body.communityId, { user, member: true });
+  const ctx = await communityContext(request, env, cors,
+    body && (body.communityId ?? body.community_id ?? body.id), { user, member: true });
   if (ctx.error) return ctx.error;
-  if (!ctx.member) return json({ error: "JoinCommunityFirst" }, 403, cors); // staff must join to chat
-  const channelId = Number(body && body.channelId);
-  const channel = await env.DB.prepare("SELECT * FROM community_channels WHERE id=? AND community_id=?").bind(channelId, ctx.community.id).first();
-  if (!channel) return json({ error: "ChannelNotFound" }, 404, cors);
-  const text = cleanString(body && (body.body ?? body.text ?? body.message), 500);
-  if (!text) return json({ error: "MessageCannotBeEmpty" }, 400, cors);
+  // Members can chat; site staff (incl. the owner) can also chat without
+  // joining first — previously an admin/owner who hadn't joined got a bare
+  // 403 JoinCommunityFirst and sending looked broken.
+  if (!ctx.member && !ctx.staff)
+    return json({ error: "JoinCommunityFirst", message: "Join this community first, then you can send messages." }, 403, cors);
+  if (!isOwner(user)) {
+    const bannedHere = await env.DB.prepare("SELECT 1 AS x FROM community_bans WHERE community_id=? AND user_id=?")
+      .bind(ctx.community.id, user.id).first();
+    if (bannedHere) return json({ error: "BannedFromCommunity", message: "You've been banned from this community." }, 403, cors);
+  }
+  let channelId = Number(body && (body.channelId ?? body.channel_id));
+  let channel = channelId > 0
+    ? await env.DB.prepare("SELECT * FROM community_channels WHERE id=? AND community_id=?").bind(channelId, ctx.community.id).first()
+    : await env.DB.prepare("SELECT * FROM community_channels WHERE community_id=? ORDER BY id LIMIT 1").bind(ctx.community.id).first();
+  if (!channel) return json({ error: "ChannelNotFound", message: "That channel doesn't exist in this community." }, 404, cors);
+  channelId = channel.id;
+  const text = cleanString(body && (body.body ?? body.text ?? body.message ?? body.content), 500);
+  if (!text) return json({ error: "MessageCannotBeEmpty", message: "Type a message first." }, 400, cors);
   const problem = await communityTextProblem(env, text);
   if (problem) return json({ error: "NotAllowed", message: problem }, 400, cors);
   const r = await env.DB.prepare("INSERT INTO community_messages (community_id,channel_id,user_id,body) VALUES (?,?,?,?)")
     .bind(ctx.community.id, channelId, user.id, text).run();
   const row = await env.DB.prepare("SELECT * FROM community_messages WHERE id=?").bind(r.meta.last_row_id).first();
-  return json({ ok: true, message: communityMessageShape({ ...row, author: user.username, author_role: ctx.member.role }) }, 201, cors);
+  return json({ ok: true, message: communityMessageShape({ ...row, author: user.username, author_role: ctx.member ? ctx.member.role : "staff" }) }, 201, cors);
 }
 async function v1CommunityMessageDelete(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors); if (error) return error;
@@ -3164,6 +3218,7 @@ async function v1CommunityMemberAction(request, env, url, cors) {
   const action = url.pathname.split("/").pop(); // kick | ban | unban | role
   const target = await targetUser(env, cleanString(body && body.username, 64));
   if (!target) return json({ error: "UserNotFound" }, 404, cors);
+  if (isOwner(target) && !isOwner(user)) return ownerProtected(cors);
   if (target.id === ctx.community.owner_id) return json({ error: "CannotTouchOwner" }, 400, cors);
   if (target.id === user.id) return json({ error: "CannotTouchSelf" }, 400, cors);
   const targetMember = await communityMembership(env, ctx.community.id, target.id);
