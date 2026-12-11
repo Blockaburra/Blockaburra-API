@@ -692,8 +692,10 @@ async function v1GetProject(request, env, url, cors) {
   if (!canSee) return json({ error: "Project not found" }, 404, cors);
   if (type === "thumbnail") {
     if (p.thumbnail_key && b2Configured(env)) {
-      const res = await b2Get(env, p.thumbnail_key);
-      if (res.ok) return new Response(res.body, { status: 200, headers: { "Content-Type": res.headers.get("Content-Type") || "image/png", "Cache-Control": p.is_public === 1 ? "public, max-age=3600" : "private, no-store", ...cors } });
+      try {
+        const res = await b2Get(env, p.thumbnail_key);
+        if (res.ok) return new Response(res.body, { status: 200, headers: { "Content-Type": res.headers.get("Content-Type") || "image/png", "Cache-Control": p.is_public === 1 ? "public, max-age=3600" : "private, no-store", ...cors } });
+      } catch (e) { console.error(e); }
     }
     return v1Pfp(request, env, url, cors);
   }
@@ -815,9 +817,43 @@ async function v1Pfp(request, env, url, cors) {
 const MAX_PROJECT_BYTES = 5000000; // matches PUBLIC_MAX_UPLOAD_SIZE intent (5 MB)
 const MAX_ASSET_COUNT = 500;
 
+// Secrets are pasted by hand in the Cloudflare dashboard, so tolerate the
+// common paste mistakes that otherwise make every upload/avatar fail with
+// "Invalid URL string.": missing https:// on B2_ENDPOINT, stray quotes or
+// whitespace/newlines, a trailing slash, or the bucket name appended to the
+// endpoint. Region is taken from the endpoint host when it is a standard
+// Backblaze host (s3.<region>.backblazeb2.com) so endpoint/region can never
+// disagree. Secret values themselves are never logged or returned.
+function cleanSecret(value) {
+  if (typeof value !== "string") return "";
+  return value.replace(/\s+/g, "").replace(/^["']+|["']+$/g, "");
+}
+function b2Settings(env) {
+  const keyId = cleanSecret(env.B2_KEY_ID);
+  const appKey = cleanSecret(env.B2_APPLICATION_KEY);
+  let bucket = cleanSecret(env.B2_BUCKET).replace(/^\/+|\/+$/g, "");
+  if (bucket.includes("/")) bucket = bucket.split("/").filter(Boolean).pop() || "";
+  let region = cleanSecret(env.B2_REGION);
+  let endpoint = cleanSecret(env.B2_ENDPOINT).replace(/\/+$/, "");
+  if (endpoint && !/^https?:\/\//i.test(endpoint)) endpoint = "https://" + endpoint.replace(/^\/+/, "");
+  if (!keyId || !appKey || !bucket || !region || !endpoint) return null;
+  let parsed;
+  try { parsed = new URL(endpoint); } catch { return null; }
+  const pathParts = parsed.pathname.split("/").filter(Boolean);
+  if (pathParts.length === 1 && decodeURIComponent(pathParts[0]) === bucket) {
+    parsed.pathname = "/";
+    endpoint = parsed.toString().replace(/\/+$/, "");
+  } else if (pathParts.length > 0) {
+    return null; // endpoint must be just the host, e.g. https://s3.us-west-004.backblazeb2.com
+  }
+  const hostRegion = parsed.hostname.match(/^s3\.([a-z0-9-]+)\.backblazeb2\.com$/i);
+  if (hostRegion) region = hostRegion[1];
+  const settings = { keyId, appKey, bucket, endpoint, region };
+  if (Object.values(settings).some(v => v.includes("REPLACE"))) return null;
+  return settings;
+}
 function b2Configured(env) {
-  return ["B2_KEY_ID","B2_APPLICATION_KEY","B2_BUCKET","B2_ENDPOINT","B2_REGION"]
-    .every(k => typeof env[k] === "string" && env[k].trim() && !env[k].includes("REPLACE"));
+  return b2Settings(env) !== null;
 }
 function storageNotConfigured(cors) {
   return json({ error: "StorageNotConfigured",
@@ -850,27 +886,34 @@ async function sha256HexBytes(bytes) {
 function encodeKey(key) { return key.split("/").map(encodeURIComponent).join("/"); }
 // One signed S3 request to B2. body: Uint8Array|null. Returns fetch Response.
 async function b2Request(env, method, key, body, contentType) {
-  const endpoint = env.B2_ENDPOINT.replace(/\/+$/, "");
-  const url = new URL(`${endpoint}/${encodeURIComponent(env.B2_BUCKET)}/${encodeKey(key)}`);
+  const settings = b2Settings(env);
+  if (!settings) throw new Error("B2 storage is not configured correctly (check B2_* Worker secrets)");
+  const url = new URL(`${settings.endpoint}/${encodeURIComponent(settings.bucket)}/${encodeKey(key)}`);
   const now = new Date();
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
   const dateStamp = amzDate.slice(0, 8);
   const payloadHash = await sha256HexBytes(body || new Uint8Array(0));
   const headers = { "x-amz-content-sha256": payloadHash, "x-amz-date": amzDate };
-  if (contentType) headers["Content-Type"] = contentType;
-  const signedHeaders = "host;x-amz-content-sha256;x-amz-date";
-  const canonical = [method, url.pathname, "", `host:${url.host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`, signedHeaders, payloadHash].join("\n");
-  const scope = `${dateStamp}/${env.B2_REGION}/s3/aws4_request`;
+  const canonicalHeaders = [];
+  if (contentType) { headers["Content-Type"] = contentType; canonicalHeaders.push(`content-type:${contentType}`); }
+  canonicalHeaders.push(`host:${url.host}`, `x-amz-content-sha256:${payloadHash}`, `x-amz-date:${amzDate}`);
+  const signedHeaders = canonicalHeaders.map(h => h.split(":")[0]).join(";");
+  const canonical = [method, url.pathname, "", canonicalHeaders.join("\n") + "\n", signedHeaders, payloadHash].join("\n");
+  const scope = `${dateStamp}/${settings.region}/s3/aws4_request`;
   const toSign = ["AWS4-HMAC-SHA256", amzDate, scope, await sha256Hex(canonical)].join("\n");
-  let k = await hmacBytes(new TextEncoder().encode("AWS4" + env.B2_APPLICATION_KEY), dateStamp);
-  k = await hmacBytes(k, env.B2_REGION); k = await hmacBytes(k, "s3"); k = await hmacBytes(k, "aws4_request");
+  let k = await hmacBytes(new TextEncoder().encode("AWS4" + settings.appKey), dateStamp);
+  k = await hmacBytes(k, settings.region); k = await hmacBytes(k, "s3"); k = await hmacBytes(k, "aws4_request");
   const signature = bytesToHex(await hmacBytes(k, toSign));
-  headers.Authorization = `AWS4-HMAC-SHA256 Credential=${env.B2_KEY_ID}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+  headers.Authorization = `AWS4-HMAC-SHA256 Credential=${settings.keyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
   return fetch(url.toString(), { method, headers, body: body && body.length ? body : undefined });
 }
 async function b2Put(env, key, bytes, contentType) {
   const res = await b2Request(env, "PUT", key, bytes, contentType || "application/octet-stream");
-  if (!res.ok) throw new Error(`B2 PUT ${key} failed: ${res.status}`);
+  if (!res.ok) {
+    // B2 error XML (code/message only, no secrets) so error_log is diagnosable.
+    const detail = (await res.text().catch(() => "")).replace(/\s+/g, " ").slice(0, 300);
+    throw new Error(`B2 PUT ${key} failed: ${res.status} ${detail}`);
+  }
 }
 function b2Get(env, key) { return b2Request(env, "GET", key, null); }
 async function b2Delete(env, key) { try { await b2Request(env, "DELETE", key, null); } catch {} }
@@ -966,6 +1009,7 @@ async function v1UploadProject(request, env, url, cors) {
       .bind(stored.storageKey, stored.thumbnailKey, JSON.stringify(stored.names), id).run();
   } catch (err) {
     console.error(err);
+    await logError(env, request, err).catch(() => {});
     await deleteProjectFiles(env, { id, storage_key: `projects/${id}/project.protobuf`,
       thumbnail_key: parsed.thumbnail ? `projects/${id}/thumbnail.${thumbExt(parsed.thumbnail)}` : null,
       assets_json: JSON.stringify(parsed.assets.map(a => a.name)) });
@@ -1003,6 +1047,7 @@ async function v1UpdateProject(request, env, url, cors) {
       }
     } catch (err) {
       console.error(err);
+      await logError(env, request, err).catch(() => {});
       return json({ error: "StorageError", message: "Saving to project storage failed. Please try again." }, 502, cors);
     }
   }
@@ -1278,9 +1323,15 @@ async function storeAvatar(env, userId, request, cors) {
   const sniff = sniffImage(bytes);
   if (!sniff) return { error: json({error:"UnsupportedPictureType"},400,cors) };
   const key = `avatars/${userId}.${sniff[0]}`;
-  await b2Put(env, key, bytes, sniff[1]);
-  await ensureAccountColumns(env);
-  await env.DB.prepare("UPDATE users SET avatar_key=?, avatar_type=? WHERE id=?").bind(key, sniff[1], userId).run();
+  try {
+    await b2Put(env, key, bytes, sniff[1]);
+    await ensureAccountColumns(env);
+    await env.DB.prepare("UPDATE users SET avatar_key=?, avatar_type=? WHERE id=?").bind(key, sniff[1], userId).run();
+  } catch (err) {
+    console.error(err);
+    await logError(env, request, err).catch(() => {});
+    return { error: json({ error: "StorageError", message: "Saving your profile picture to storage failed. Please try again." }, 502, cors) };
+  }
   return { ok: true };
 }
 async function v1SetPfp(request, env, url, cors) {
