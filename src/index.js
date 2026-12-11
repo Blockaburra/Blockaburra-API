@@ -1483,7 +1483,15 @@ async function effectivePermissions(env, user) {
 async function hasPermission(env, user, permission) {
   if (!user) return false;
   if (user.id === OWNER_USER_ID) return true;
-  return (await effectivePermissions(env, user)).includes(permission);
+  // requireUser() returns a partial row (no is_mod); load the full row so
+  // mod role defaults (e.g. delete_projects) actually apply.
+  let full = user;
+  if (user.is_mod === undefined) {
+    await ensureAccountColumns(env);
+    full = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(user.id).first();
+    if (!full) return false;
+  }
+  return (await effectivePermissions(env, full)).includes(permission);
 }
 async function audit(env, actor, action, targetType = "", targetId = "", details = "") {
   try {
