@@ -1,0 +1,113 @@
+# Blockaburra-API
+
+The backend API for **Blockaburra**, an open-source, Aussie-flavoured fork of
+[PenguinMod](https://penguinmod.com) (itself a Scratch mod). It runs as a
+single dependency-free [Cloudflare Worker](https://workers.cloudflare.com)
+backed by a [Cloudflare D1](https://developers.cloudflare.com/d1/) database,
+so it fits comfortably in Cloudflare's free tier.
+
+Live deployment: https://blockaburra-api.blockaburra.workers.dev
+Home page: https://blockaburra.pages.dev
+
+## What it does
+
+- Accounts: register, log in/out, sessions (PBKDF2-SHA256 password hashing via
+  WebCrypto, hashed session tokens stored in D1, HttpOnly cookie or Bearer
+  token)
+- Projects: list, search, create, read, update and delete project metadata
+- Comments, likes and favourites
+- A home-page-compatible `/api/v1/...` surface so the Blockaburra home page
+  (forked from PenguinMod-Home) can talk to this API instead of PenguinMod's
+  servers
+
+Project file uploads to Backblaze B2 are stubbed for now
+(`POST /api/uploads/presign` returns 501); projects currently store metadata
+plus an optional project URL.
+
+## Endpoints
+
+### Core API
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api/health` | Health check |
+| POST | `/api/auth/register` | Create an account |
+| POST | `/api/auth/login` | Log in |
+| POST | `/api/auth/logout` | Log out |
+| GET | `/api/auth/me` | Current user |
+| GET | `/api/projects` | List public projects |
+| POST | `/api/projects` | Create a project (auth) |
+| GET | `/api/projects/:id` | Get a project |
+| PATCH | `/api/projects/:id` | Update own project (auth) |
+| DELETE | `/api/projects/:id` | Delete own project (auth) |
+| GET | `/api/projects/:id/comments` | List comments |
+| POST | `/api/projects/:id/comments` | Add a comment (auth) |
+| POST | `/api/projects/:id/like` | Toggle like (auth) |
+| POST | `/api/projects/:id/favourite` | Toggle favourite (auth) |
+| POST | `/api/uploads/presign` | B2 upload presigning (stub, 501) |
+
+### Home-page compatible API (`/api/v1`)
+
+- `GET /api/v1/projects/frontpage` — latest/featured/voted project lists
+- `GET /api/v1/projects/getprojects`, `searchprojects`,
+  `getprojectsbyauthor`, `searchusers`, `getremixes`, `getproject`
+- `GET /api/v1/projects/canuploadprojects`, `canviewprojects`
+- `GET /api/v1/misc/getStats`
+- `POST /api/v1/users/createAccount`, `passwordlogin`, `logout`
+- `GET /api/v1/users/userfromcode`, `extrainfostatus`, `userexists`,
+  `profile`, `getusername`, `getpfp`, `getMyFeed`, `getmessages`
+
+CORS is restricted to the origins in the `ALLOWED_ORIGIN` var.
+
+## Setup
+
+You need a free Cloudflare account and [Wrangler](https://developers.cloudflare.com/workers/wrangler/).
+
+1. Create the D1 database:
+
+   ```sh
+   wrangler d1 create blockaburra
+   ```
+
+2. Put the returned `database_id` into `wrangler.toml` (the one committed
+   here points at Blockaburra's own database; use yours for your fork).
+
+3. Apply the schema:
+
+   ```sh
+   wrangler d1 execute blockaburra --file=schema.sql --remote
+   ```
+
+   This creates the `users`, `sessions`, `projects`, `comments`, `likes`
+   and `favourites` tables.
+
+4. Set `ALLOWED_ORIGIN` in `wrangler.toml` to your frontend's exact origin
+   (comma-separated for several).
+
+5. Deploy:
+
+   ```sh
+   wrangler deploy
+   ```
+
+6. Check it: open `https://<your-worker>.workers.dev/api/health`.
+
+Optional Backblaze B2 settings live in `wrangler.toml` vars (`B2_BUCKET`,
+`B2_ENDPOINT`, `B2_REGION`). Keys are secrets — never commit them:
+
+```sh
+wrangler secret put B2_KEY_ID
+wrangler secret put B2_APPLICATION_KEY
+```
+
+## Attribution and licences
+
+Blockaburra is an open-source fork of PenguinMod. This API is original code
+written for Blockaburra to replace PenguinMod's Node/MongoDB/MinIO backend
+with a Workers + D1 implementation; see [LICENSE-NOTES.md](LICENSE-NOTES.md)
+for how the upstream components' licences apply across the Blockaburra
+repositories.
+
+Blockaburra is not affiliated with or endorsed by PenguinMod, Scratch,
+TurboWarp, the Scratch Team, or the Scratch Foundation. Scratch is a product
+of the Scratch Foundation (https://scratch.mit.edu).

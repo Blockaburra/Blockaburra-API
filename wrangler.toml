@@ -1,0 +1,23 @@
+# Blockaburra API Worker — copy/adjust placeholders before deploying.
+name = "blockaburra-api"
+main = "src/index.js"
+compatibility_date = "2026-12-11"
+workers_dev = true
+
+[vars]
+# Exact frontend origin allowed to call the API with cookies.
+# Add the pages.dev origin here too while testing, comma-separated.
+ALLOWED_ORIGIN = "https://blockaburra.is-a.dev,https://blockaburra.pages.dev"
+# Backblaze B2 (non-secret values only)
+B2_BUCKET = "REPLACE_WITH_YOUR_B2_BUCKET"
+B2_ENDPOINT = "https://s3.REPLACE_WITH_REGION.backblazeb2.com"
+B2_REGION = "REPLACE_WITH_REGION"
+
+# Secrets — do NOT put these here. Run:
+#   wrangler secret put B2_KEY_ID
+#   wrangler secret put B2_APPLICATION_KEY
+
+[[d1_databases]]
+binding = "DB"
+database_name = "blockaburra"
+database_id = "00933e23-5c77-4243-b3ce-90cdc40e3496"
