@@ -64,6 +64,10 @@ function matchRoute(method, path) {
     ["GET", /^\/api\/v1\/misc\/getStats$/, "stats", v1Stats],
     ["POST", /^\/api\/v1\/users\/createAccount$/, "v1create", v1CreateAccount],
     ["POST", /^\/api\/v1\/users\/passwordlogin$/, "v1login", v1PasswordLogin],
+    ["GET", /^\/api\/v1\/users\/(?:loginoauthaccount|createoauthaccount)$/, "oauthstart", oauthStart],
+    ["GET", /^\/api\/v1\/users\/oauthcallback$/, "oauthcallback", oauthCallback],
+    ["GET", /^\/api\/v1\/users\/scratchcallback$/, "scratchcallback", scratchCallback],
+    ["GET", /^\/api\/v1\/users\/gettokenfromonetimecode$/, "ott", getTokenFromOneTimeCode],
     ["POST", /^\/api\/v1\/users\/logout$/, "v1logout", logout],
     ["GET", /^\/api\/v1\/users\/userfromcode$/, "v1fromcode", v1UserFromCode],
     ["GET", /^\/api\/v1\/users\/extrainfostatus$/, "v1extra", (r,e,u,c)=>json({birthdayEntered:true,countryEntered:true,isEmailVerified:true},200,c)],
@@ -215,6 +219,7 @@ async function register(request, env, url, cors) {
   const username = cleanString(body.username, 24);
   const email = cleanString(body.email, 254).toLowerCase();
   const password = typeof body.password === "string" ? body.password : "";
+  if (!(await verifyTurnstile(env, body.captcha_token, request))) return json({ error: "InvalidCaptcha" }, 400, cors);
   if (!isValidUsername(username)) return json({ error: "Username must be 3-24 letters, numbers, _ or -" }, 400, cors);
   if (!isValidEmail(email)) return json({ error: "Enter a valid email address" }, 400, cors);
   if (password.length < 10 || password.length > 200) {
@@ -504,7 +509,9 @@ async function v1CreateAccount(request, env, url, cors) {
   const username = cleanString(body.username, 24);
   const email = cleanString(body.email, 254).toLowerCase() || `${username.toLowerCase()}@users.blockaburra.invalid`;
   const password = typeof body.password === "string" ? body.password : "";
+  if (!(await verifyTurnstile(env, body.captcha_token, request))) return json({ error: "InvalidCaptcha" }, 400, cors);
   if (!isValidUsername(username)) return json({ error: "InvalidUsername" }, 400, cors);
+  if (username.toLowerCase() === "admin") return json({ error: "UsernameTaken" }, 409, cors); // reserved for site owner
   if (password.length < 8) return json({ error: "PasswordTooShort" }, 400, cors);
   const existing = await env.DB.prepare("SELECT id FROM users WHERE username=? COLLATE NOCASE OR email=?").bind(username, email).first();
   if (existing) return json({ error: "UsernameTaken" }, 409, cors);
@@ -518,6 +525,7 @@ async function v1PasswordLogin(request, env, url, cors) {
   if (!body) return json({ error: "InvalidJSON" }, 400, cors);
   const username = cleanString(body.username, 254);
   const password = typeof body.password === "string" ? body.password : "";
+  if (!(await verifyTurnstile(env, body.captcha_token, request))) return json({ error: "InvalidCaptcha" }, 400, cors);
   const user = await env.DB.prepare("SELECT * FROM users WHERE username=? COLLATE NOCASE OR email=?").bind(username, username.toLowerCase()).first();
   if (!user) return json({ error: "InvalidLogin" }, 401, cors);
   const { hash } = await hashPassword(password, user.password_salt);
@@ -528,7 +536,7 @@ async function v1PasswordLogin(request, env, url, cors) {
 async function v1UserFromCode(request, env, url, cors) {
   const user = await currentUser(request, env);
   if (!user) return json({ error: "InvalidToken" }, 401, cors);
-  return json({ username: user.username, id: user.id, admin: false, approver: false, birthdayEntered: true, countryEntered: true, isEmailVerified: true }, 200, cors);
+  return json({ username: user.username, id: user.id, admin: Boolean(user.is_admin), approver: Boolean(user.is_admin), birthdayEntered: true, countryEntered: true, isEmailVerified: true }, 200, cors);
 }
 async function v1UserExists(request, env, url, cors) {
   const username = url.searchParams.get("username") || "";
@@ -550,4 +558,150 @@ async function v1GetUsername(request, env, url, cors) {
 function v1Pfp(request, env, url, cors) {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" rx="32" fill="#0f766e"/><text x="128" y="150" font-size="110" text-anchor="middle" fill="#fef3c7" font-family="sans-serif" font-weight="bold">B</text></svg>`;
   return new Response(svg, { status: 200, headers: { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400", ...cors } });
+}
+
+// ---------- Turnstile + social sign-in (GitHub / Google / Scratch Auth) ----------
+// Secrets (Worker secrets only, never git): TURNSTILE_SECRET,
+// GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET, GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET.
+// Scratch uses Scratch Auth (auth.itinerary.eu.org, unofficial community
+// service, not Scratch Foundation OAuth - Scratch has no official OAuth).
+
+async function verifyTurnstile(env, token, request) {
+  if (!env.TURNSTILE_SECRET) return true; // not configured (local dev)
+  if (!token || typeof token !== "string") return false;
+  try {
+    const form = new FormData();
+    form.append("secret", env.TURNSTILE_SECRET);
+    form.append("response", token);
+    const ip = request.headers.get("CF-Connecting-IP");
+    if (ip) form.append("remoteip", ip);
+    const res = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", { method: "POST", body: form });
+    const data = await res.json();
+    return data.success === true;
+  } catch { return false; }
+}
+
+function homeOrigin(env) {
+  return (env.HOME_ORIGIN || (env.ALLOWED_ORIGIN || "https://blockaburra.pages.dev").split(",")[0]).trim();
+}
+function htmlPage(title, body, status = 200) {
+  return new Response(`<!doctype html><meta charset=utf-8><title>${title}</title><body style="font-family:sans-serif;max-width:560px;margin:40px auto;padding:0 16px"><h1>${title}</h1>${body}<p><a href="https://blockaburra.pages.dev/signin">Back to Blockaburra sign in</a></p>`, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });
+}
+async function hmacHex(secret, msg) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return bytesToHex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(msg)));
+}
+async function makeState(env, provider) {
+  const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+  const exp = Date.now() + 10 * 60 * 1000;
+  const sig = await hmacHex(env.OAUTH_STATE_SECRET || env.GITHUB_CLIENT_SECRET || env.GOOGLE_CLIENT_SECRET || "blockaburra", `${provider}.${nonce}.${exp}`);
+  return `${nonce}.${exp}.${sig}`;
+}
+async function checkState(env, provider, state) {
+  const [nonce, exp, sig] = String(state || "").split(".");
+  if (!nonce || !exp || !sig || Number(exp) < Date.now()) return false;
+  const expect = await hmacHex(env.OAUTH_STATE_SECRET || env.GITHUB_CLIENT_SECRET || env.GOOGLE_CLIENT_SECRET || "blockaburra", `${provider}.${nonce}.${exp}`);
+  return timingSafeEqual(sig, expect);
+}
+const OAUTH_PROVIDERS = {
+  github: { id: "GITHUB_CLIENT_ID", secret: "GITHUB_CLIENT_SECRET", label: "GitHub",
+    authUrl: (id, cb, state) => `https://github.com/login/oauth/authorize?client_id=${id}&redirect_uri=${encodeURIComponent(cb)}&scope=${encodeURIComponent("read:user user:email")}&state=${state}` },
+  google: { id: "GOOGLE_CLIENT_ID", secret: "GOOGLE_CLIENT_SECRET", label: "Google",
+    authUrl: (id, cb, state) => `https://accounts.google.com/o/oauth2/v2/auth?client_id=${id}&redirect_uri=${encodeURIComponent(cb)}&response_type=code&scope=${encodeURIComponent("openid email profile")}&state=${state}` },
+};
+async function oauthStart(request, env, url) {
+  const method = url.searchParams.get("method");
+  if (method === "scratch") {
+    const cb = `${url.origin}/api/v1/users/scratchcallback`;
+    const redirect = btoa(cb);
+    return Response.redirect(`https://auth.itinerary.eu.org/auth/?redirect=${encodeURIComponent(redirect)}&name=${encodeURIComponent("Blockaburra")}`, 302);
+  }
+  const p = OAUTH_PROVIDERS[method];
+  if (!p) return htmlPage("Unknown sign-in method", "<p>That sign-in method is not supported.</p>", 400);
+  if (!env[p.id] || !env[p.secret]) {
+    return htmlPage(`${p.label} sign-in is not set up yet`,
+      `<p>Blockaburra's owner still needs to create a ${p.label} OAuth app and add its client ID/secret to the API. Username + password sign-in works now.</p><p>Callback URL to register: <code>${url.origin}/api/v1/users/oauthcallback?provider=${method}</code></p>`, 503);
+  }
+  const cb = `${url.origin}/api/v1/users/oauthcallback?provider=${method}`;
+  return Response.redirect(p.authUrl(env[p.id], cb, await makeState(env, method)), 302);
+}
+async function ensureAuthTables(env) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS oauth_identities (provider TEXT NOT NULL, provider_user_id TEXT NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (provider, provider_user_id))").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS oauth_codes (code_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TEXT NOT NULL)").run();
+}
+async function findOrCreateOAuthUser(env, provider, providerUserId, suggestedUsername, email) {
+  await ensureAuthTables(env);
+  const linked = await env.DB.prepare("SELECT u.* FROM oauth_identities o JOIN users u ON u.id=o.user_id WHERE o.provider=? AND o.provider_user_id=?").bind(provider, String(providerUserId)).first();
+  if (linked) return linked;
+  let base = String(suggestedUsername || "blockaburra"); if (base.toLowerCase() === "admin") base = "admin_user"; base = base.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 20) || "blockaburra";
+  if (base.length < 3) base = (base + "user").slice(0, 20);
+  let username = base;
+  for (let i = 0; await env.DB.prepare("SELECT id FROM users WHERE username=? COLLATE NOCASE").bind(username).first(); i++) {
+    username = `${base.slice(0, 16)}_${bytesToHex(crypto.getRandomValues(new Uint8Array(2)))}`;
+    if (i > 20) throw new Error("username");
+  }
+  const mail = (email || `${provider}-${providerUserId}@users.blockaburra.invalid`).toLowerCase();
+  const existingMail = await env.DB.prepare("SELECT * FROM users WHERE email=?").bind(mail).first();
+  let user = existingMail;
+  if (!user) {
+    const { salt, hash } = await hashPassword(bytesToHex(crypto.getRandomValues(new Uint8Array(24))));
+    const r = await env.DB.prepare("INSERT INTO users (username,email,password_salt,password_hash) VALUES (?,?,?,?)").bind(username, mail, salt, hash).run();
+    user = { id: r.meta.last_row_id, username };
+  }
+  await env.DB.prepare("INSERT OR IGNORE INTO oauth_identities (provider,provider_user_id,user_id) VALUES (?,?,?)").bind(provider, String(providerUserId), user.id).run();
+  return user;
+}
+async function finishOAuth(env, user) {
+  await ensureAuthTables(env);
+  const code = bytesToHex(crypto.getRandomValues(new Uint8Array(24)));
+  await env.DB.prepare("INSERT INTO oauth_codes (code_hash,user_id,expires_at) VALUES (?,?,?)")
+    .bind(await sha256Hex(code), user.id, new Date(Date.now() + 5 * 60 * 1000).toISOString()).run();
+  return Response.redirect(`${homeOrigin(env)}/exchangeottcode?code=${code}`, 302);
+}
+async function oauthCallback(request, env, url) {
+  const provider = url.searchParams.get("provider");
+  const code = url.searchParams.get("code");
+  const p = OAUTH_PROVIDERS[provider];
+  if (!p || !code || !(await checkState(env, provider, url.searchParams.get("state"))))
+    return htmlPage("Sign-in failed", "<p>The sign-in link was invalid or expired. Please try again.</p>", 400);
+  const cb = `${url.origin}/api/v1/users/oauthcallback?provider=${provider}`;
+  let profile;
+  if (provider === "github") {
+    const tok = await (await fetch("https://github.com/login/oauth/access_token", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ client_id: env[p.id], client_secret: env[p.secret], code, redirect_uri: cb }) })).json();
+    if (!tok.access_token) return htmlPage("Sign-in failed", "<p>GitHub did not return a token.</p>", 400);
+    const gh = { Authorization: `Bearer ${tok.access_token}`, "User-Agent": "Blockaburra", Accept: "application/vnd.github+json" };
+    profile = await (await fetch("https://api.github.com/user", { headers: gh })).json();
+    if (!profile.email) {
+      const emails = await (await fetch("https://api.github.com/user/emails", { headers: gh })).json();
+      profile.email = Array.isArray(emails) ? (emails.find(e => e.primary && e.verified) || emails[0] || {}).email : null;
+    }
+    profile = { id: profile.id, username: profile.login, email: profile.email };
+  } else {
+    const tok = await (await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: env[p.id], client_secret: env[p.secret], code, redirect_uri: cb, grant_type: "authorization_code" }) })).json();
+    if (!tok.access_token) return htmlPage("Sign-in failed", "<p>Google did not return a token.</p>", 400);
+    const g = await (await fetch("https://openidconnect.googleapis.com/v1/userinfo", { headers: { Authorization: `Bearer ${tok.access_token}` } })).json();
+    profile = { id: g.sub, username: (g.email || "blockaburra").split("@")[0], email: g.email_verified ? g.email : null };
+  }
+  if (!profile.id) return htmlPage("Sign-in failed", "<p>Could not read your profile.</p>", 400);
+  const user = await findOrCreateOAuthUser(env, provider, profile.id, profile.username, profile.email);
+  return finishOAuth(env, user);
+}
+async function scratchCallback(request, env, url) {
+  const privateCode = url.searchParams.get("privateCode");
+  if (!privateCode) return htmlPage("Scratch sign-in failed", "<p>No code returned from Scratch Auth.</p>", 400);
+  const data = await (await fetch(`https://auth.itinerary.eu.org/api/auth/verifyToken?privateCode=${encodeURIComponent(privateCode)}`)).json().catch(() => null);
+  if (!data || data.valid !== true || !data.username)
+    return htmlPage("Scratch sign-in failed", "<p>Scratch Auth could not verify that account. Please try again.</p>", 400);
+  const user = await findOrCreateOAuthUser(env, "scratch", data.username.toLowerCase(), data.username, null);
+  return finishOAuth(env, user);
+}
+async function getTokenFromOneTimeCode(request, env, url, cors) {
+  await ensureAuthTables(env);
+  const code = url.searchParams.get("code") || "";
+  const row = await env.DB.prepare("SELECT c.user_id, u.username FROM oauth_codes c JOIN users u ON u.id=c.user_id WHERE c.code_hash=? AND c.expires_at>?")
+    .bind(await sha256Hex(code), new Date().toISOString()).first();
+  if (!row) return json({ error: "InvalidCode" }, 400, cors);
+  await env.DB.prepare("DELETE FROM oauth_codes WHERE code_hash=?").bind(await sha256Hex(code)).run();
+  const token = await createSession(env, row.user_id);
+  return json({ token, username: row.username }, 200, cors);
 }
