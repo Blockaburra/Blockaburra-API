@@ -137,3 +137,15 @@ CREATE TABLE IF NOT EXISTS site_content (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_site_content_type ON site_content(type, published, created_at DESC);
+
+-- Batch 5 additions (2026-12-11): Communities. Worker also creates these
+-- idempotently (ensureCommunityTables), so no manual D1 migration is needed.
+CREATE TABLE IF NOT EXISTS communities (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', icon TEXT NOT NULL DEFAULT '', owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, is_public INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS community_members (community_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL DEFAULT 'member', joined_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY(community_id,user_id));
+CREATE TABLE IF NOT EXISTS community_bans (community_id INTEGER NOT NULL, user_id INTEGER NOT NULL, banned_by INTEGER, created_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY(community_id,user_id));
+CREATE TABLE IF NOT EXISTS community_channels (id INTEGER PRIMARY KEY AUTOINCREMENT, community_id INTEGER NOT NULL, name TEXT NOT NULL, topic TEXT NOT NULL DEFAULT '', created_by INTEGER, created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(community_id,name));
+CREATE TABLE IF NOT EXISTS community_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, community_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, user_id INTEGER NOT NULL, body TEXT NOT NULL DEFAULT '', deleted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS community_invites (code TEXT PRIMARY KEY, community_id INTEGER NOT NULL, created_by INTEGER, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE INDEX IF NOT EXISTS idx_comm_msg_channel ON community_messages(channel_id, id);
+CREATE INDEX IF NOT EXISTS idx_comm_members_user ON community_members(user_id);
+CREATE INDEX IF NOT EXISTS idx_communities_public ON communities(is_public, created_at DESC);

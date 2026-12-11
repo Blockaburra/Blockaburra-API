@@ -173,6 +173,23 @@ function matchRoute(method, path) {
     ["POST", /^\/api\/v1\/studios\/addproject$/, "studioadd", v1StudioAddProject],
     ["POST", /^\/api\/v1\/studios\/removeproject$/, "studioremove", v1StudioRemoveProject],
     ["POST", /^\/api\/v1\/studios\/delete$/, "studiodelete", v1StudioDelete],
+    // Batch 5: Communities
+    ["GET", /^\/api\/v1\/communities\/list$/, "commlist", v1CommunityList],
+    ["GET", /^\/api\/v1\/communities\/mine$/, "commmine", v1CommunityMine],
+    ["GET", /^\/api\/v1\/communities\/get$/, "commget", v1CommunityGet],
+    ["POST", /^\/api\/v1\/communities\/create$/, "commcreate", v1CommunityCreate],
+    ["POST", /^\/api\/v1\/communities\/(?:join|joininvite)$/, "commjoin", v1CommunityJoin],
+    ["POST", /^\/api\/v1\/communities\/leave$/, "commleave", v1CommunityLeave],
+    ["POST", /^\/api\/v1\/communities\/update$/, "commupdate", v1CommunityUpdate],
+    ["POST", /^\/api\/v1\/communities\/delete$/, "commdelete", v1CommunityDelete],
+    ["POST", /^\/api\/v1\/communities\/invite\/regenerate$/, "comminvite", v1CommunityInviteRegen],
+    ["POST", /^\/api\/v1\/communities\/channels\/create$/, "commchancreate", v1CommunityChannelCreate],
+    ["POST", /^\/api\/v1\/communities\/channels\/delete$/, "commchandel", v1CommunityChannelDelete],
+    ["GET", /^\/api\/v1\/communities\/messages$/, "commmsgs", v1CommunityMessages],
+    ["POST", /^\/api\/v1\/communities\/messages\/send$/, "commsend", v1CommunitySend],
+    ["POST", /^\/api\/v1\/communities\/messages\/delete$/, "commmsgdel", v1CommunityMessageDelete],
+    ["POST", /^\/api\/v1\/communities\/report$/, "commreport", v1CommunityReport],
+    ["POST", /^\/api\/v1\/communities\/members\/(?:kick|ban|unban|role)$/, "commmember", v1CommunityMemberAction],
   ];
   for (const [m, pattern, name, handler] of routes) {
     if (m !== method) continue;
@@ -1611,7 +1628,7 @@ async function v1SendReport(request, env, url, cors) {
   const type = cleanString(body && body.type, 32) || "project";
   const target = String((body && (body.target ?? body.targetID ?? body.id)) || "").slice(0, 64);
   const reason = cleanString(body && (body.reason ?? body.report), 1000);
-  if (!["project", "user", "comment", "studio"].includes(type) || !target || !reason)
+  if (!["project", "user", "comment", "studio", "community", "community_message"].includes(type) || !target || !reason)
     return json({ error: "InvalidReport" }, 400, cors);
   if (type === "project") {
     const p = await visibleProject(request, env, target);
@@ -1971,7 +1988,7 @@ async function v1ProjectAccessToken(request, env, url, cors) {
   return json({ token, expiresInSeconds: 7200 }, 200, cors);
 }
 async function deleteUserCompletely(env, target) {
-  await ensureProjectColumns(env); await ensureAccountColumns(env); await ensurePart3Tables(env); await ensureAuthTables(env);
+  await ensureProjectColumns(env); await ensureAccountColumns(env); await ensurePart3Tables(env); await ensureAuthTables(env); await ensureCommunityTables(env);
   const { results: projects } = await env.DB.prepare("SELECT * FROM projects WHERE user_id=?").bind(target.id).all();
   for (const p of projects) await deleteProjectFiles(env, p);
   if (target.avatar_key && b2Configured(env)) await b2Delete(env, target.avatar_key);
@@ -1984,6 +2001,9 @@ async function deleteUserCompletely(env, target) {
     ["UPDATE reports SET reporter_id=NULL WHERE reporter_id=?", target.id],
     ["DELETE FROM studio_projects WHERE added_by=?", target.id],
     ["DELETE FROM studio_members WHERE user_id=?", target.id],
+    ["DELETE FROM community_messages WHERE user_id=?", target.id],
+    ["DELETE FROM community_members WHERE user_id=?", target.id],
+    ["DELETE FROM community_bans WHERE user_id=?", target.id],
     ["DELETE FROM studios WHERE owner_id=?", target.id],
     ["DELETE FROM access_tokens WHERE user_id=?", target.id],
     ["DELETE FROM oauth_codes WHERE user_id=?", target.id],
@@ -1992,6 +2012,8 @@ async function deleteUserCompletely(env, target) {
     ["DELETE FROM projects WHERE user_id=?", target.id],
     ["DELETE FROM users WHERE id=?", target.id],
   ];
+  try { const owned = await env.DB.prepare("SELECT id FROM communities WHERE owner_id=?").bind(target.id).all();
+    for (const c of owned.results) await deleteCommunityRows(env, c.id); } catch {}
   for (const [sql, ...binds] of stmts) {
     try { await env.DB.prepare(sql).bind(...binds).run(); } catch (e) { console.error(JSON.stringify({ level: "error", route: "deleteUser", message: String(e && e.message || e) })); }
   }
@@ -2140,5 +2162,392 @@ async function v1StudioDelete(request, env, url, cors) {
   await env.DB.prepare("DELETE FROM studio_projects WHERE studio_id=?").bind(id).run();
   await env.DB.prepare("DELETE FROM studio_members WHERE studio_id=?").bind(id).run();
   await env.DB.prepare("DELETE FROM studios WHERE id=?").bind(id).run();
+  return json({ ok: true }, 200, cors);
+}
+
+// ---------- Batch 5: Communities (Discord-like, kids-site safe) ----------
+// No DMs. Login required to join/chat. Public communities are discoverable;
+// private ones are invite-only. Site admin/mod can remove anything.
+let communityTablesReady = false;
+async function ensureCommunityTables(env) {
+  if (communityTablesReady) return;
+  await ensureAccountColumns(env);
+  const stmts = [
+    "CREATE TABLE IF NOT EXISTS communities (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', icon TEXT NOT NULL DEFAULT '', owner_id INTEGER NOT NULL, is_public INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')))",
+    "CREATE TABLE IF NOT EXISTS community_members (community_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL DEFAULT 'member', joined_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY(community_id,user_id))",
+    "CREATE TABLE IF NOT EXISTS community_bans (community_id INTEGER NOT NULL, user_id INTEGER NOT NULL, banned_by INTEGER, created_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY(community_id,user_id))",
+    "CREATE TABLE IF NOT EXISTS community_channels (id INTEGER PRIMARY KEY AUTOINCREMENT, community_id INTEGER NOT NULL, name TEXT NOT NULL, topic TEXT NOT NULL DEFAULT '', created_by INTEGER, created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(community_id,name))",
+    "CREATE TABLE IF NOT EXISTS community_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, community_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, user_id INTEGER NOT NULL, body TEXT NOT NULL DEFAULT '', deleted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')))",
+    "CREATE TABLE IF NOT EXISTS community_invites (code TEXT PRIMARY KEY, community_id INTEGER NOT NULL, created_by INTEGER, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')))",
+    "CREATE INDEX IF NOT EXISTS idx_comm_msg_channel ON community_messages(channel_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_comm_members_user ON community_members(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_communities_public ON communities(is_public, created_at DESC)",
+  ];
+  for (const s of stmts) await env.DB.prepare(s).run();
+  communityTablesReady = true;
+}
+const COMMUNITY_BAD_WORDS = ["fuck","shit","bitch","bastard","dick","pussy","cunt","nigger","nigga","faggot","retard","whore","slut","porn","sexchat","kys","kill yourself"];
+async function communityTextProblem(env, text) {
+  const t = String(text || "");
+  if (/[^\s@]+@[^\s@]+\.[^\s@]+/.test(t)) return "Please don't share email addresses in chat.";
+  if (/(?:\+?\d[\s\-()]*){8,}\d/.test(t.replace(/[a-z]/gi, "")) && /\d{3}[\s\-]\d{3,}/.test(t)) return "Please don't share phone numbers in chat.";
+  let extra = [];
+  try { const v = JSON.parse(await getSetting(env, "profanity", "[]")); if (Array.isArray(v)) extra = v.filter(x => typeof x === "string"); } catch {}
+  const norm = " " + t.toLowerCase().replace(/[@4]/g, "a").replace(/[1!|]/g, "i").replace(/3/g, "e").replace(/0/g, "o").replace(/[^a-z ]+/g, " ").replace(/\s+/g, " ") + " ";
+  const squashed = norm.replace(/ /g, "");
+  for (const w of [...COMMUNITY_BAD_WORDS, ...extra]) {
+    const word = String(w).toLowerCase().replace(/[^a-z ]+/g, "").trim();
+    if (!word) continue;
+    if (norm.includes(" " + word + " ") || (word.length >= 5 && squashed.includes(word.replace(/ /g, ""))))
+      return "That message has language that isn't allowed on Blockaburra. Please reword it.";
+  }
+  return null;
+}
+function cleanCommunityIcon(v) {
+  const s = cleanString(v, 300);
+  if (!s) return "";
+  if (/^https:\/\//i.test(s)) return s;
+  return [...s].slice(0, 4).join("");
+}
+function communityShape(r, extra = {}) {
+  return { id: r.id, name: r.name, description: r.description || "", icon: r.icon || "",
+    isPublic: r.is_public === 1, owner: { id: r.owner_id, username: r.owner_username || "" },
+    memberCount: r.member_count || 0, createdAt: r.created_at, ...extra };
+}
+async function fetchCommunity(env, id) {
+  await ensureCommunityTables(env);
+  if (!Number.isInteger(Number(id)) || Number(id) <= 0) return null;
+  return env.DB.prepare(`SELECT c.*, u.username AS owner_username,
+    (SELECT COUNT(*) FROM community_members m WHERE m.community_id=c.id) AS member_count
+    FROM communities c JOIN users u ON u.id=c.owner_id WHERE c.id=?`).bind(Number(id)).first();
+}
+async function communityMembership(env, communityId, userId) {
+  if (!userId) return null;
+  return env.DB.prepare("SELECT * FROM community_members WHERE community_id=? AND user_id=?").bind(communityId, userId).first();
+}
+async function isSiteStaff(env, user) {
+  if (!user) return false;
+  if (user.is_admin) return true;
+  await ensureAccountColumns(env);
+  const full = await env.DB.prepare("SELECT is_admin, is_mod FROM users WHERE id=?").bind(user.id).first();
+  return Boolean(full && (full.is_admin || full.is_mod));
+}
+// Returns {community, member, staff} or {error:Response}. opts.member=true
+// requires membership (site staff bypass for moderation reads/deletes).
+async function communityContext(request, env, cors, id, opts = {}) {
+  await ensureCommunityTables(env);
+  const community = await fetchCommunity(env, id);
+  if (!community) return { error: json({ error: "CommunityNotFound" }, 404, cors) };
+  const me = opts.user !== undefined ? opts.user : await currentUser(request, env);
+  const staff = await isSiteStaff(env, me);
+  const member = me ? await communityMembership(env, community.id, me.id) : null;
+  if (!community.is_public && !member && !staff && !opts.invitePreview)
+    return { error: json({ error: "CommunityNotFound" }, 404, cors) };
+  if (opts.member && !member && !staff)
+    return { error: json({ error: "JoinCommunityFirst", message: "Join this community first." }, 403, cors) };
+  return { community, member, staff, me };
+}
+function canModerateCommunity(ctx) {
+  return ctx.staff || (ctx.member && (ctx.member.role === "owner" || ctx.member.role === "mod"));
+}
+async function makeInvite(env, communityId, userId) {
+  const code = bytesToHex(crypto.getRandomValues(new Uint8Array(9)));
+  await env.DB.prepare("INSERT INTO community_invites (code,community_id,created_by) VALUES (?,?,?)").bind(code, communityId, userId).run();
+  return code;
+}
+async function currentInvite(env, communityId) {
+  const row = await env.DB.prepare("SELECT code FROM community_invites WHERE community_id=? AND revoked=0 ORDER BY created_at DESC LIMIT 1").bind(communityId).first();
+  return row ? row.code : null;
+}
+async function v1CommunityList(request, env, url, cors) {
+  await ensureCommunityTables(env);
+  const q = cleanString(url.searchParams.get("query"), 64);
+  const page = Math.max(parseInt(url.searchParams.get("page") || "0", 10) || 0, 0);
+  const { results } = await env.DB.prepare(`SELECT c.*, u.username AS owner_username,
+    (SELECT COUNT(*) FROM community_members m WHERE m.community_id=c.id) AS member_count
+    FROM communities c JOIN users u ON u.id=c.owner_id
+    WHERE c.is_public=1 AND (c.name LIKE ? ESCAPE '\\' OR c.description LIKE ? ESCAPE '\\')
+    ORDER BY member_count DESC, c.created_at DESC LIMIT 30 OFFSET ?`)
+    .bind(`%${escapeLike(q)}%`, `%${escapeLike(q)}%`, page * 30).all();
+  const me = await currentUser(request, env);
+  let mine = new Set();
+  if (me) {
+    const rows = await env.DB.prepare("SELECT community_id FROM community_members WHERE user_id=?").bind(me.id).all();
+    mine = new Set(rows.results.map(r => r.community_id));
+  }
+  return json({ communities: results.map(r => communityShape(r, { isMember: mine.has(r.id) })) }, 200, cors);
+}
+async function v1CommunityMine(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  await ensureCommunityTables(env);
+  const { results } = await env.DB.prepare(`SELECT c.*, u.username AS owner_username, m.role AS my_role,
+    (SELECT COUNT(*) FROM community_members mm WHERE mm.community_id=c.id) AS member_count
+    FROM community_members m JOIN communities c ON c.id=m.community_id JOIN users u ON u.id=c.owner_id
+    WHERE m.user_id=? ORDER BY c.name`).bind(user.id).all();
+  return json({ communities: results.map(r => communityShape(r, { isMember: true, myRole: r.my_role })) }, 200, cors);
+}
+async function v1CommunityCreate(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const limited = await rateLimit(request, env, cors, "community-create", 5, 3600, String(user.id)); if (limited) return limited;
+  const body = await readJson(request);
+  const name = cleanString(body && body.name, 60);
+  const description = cleanString(body && body.description, 500);
+  if (name.length < 3) return json({ error: "NameTooShort", message: "Give your community a name (at least 3 characters)." }, 400, cors);
+  const problem = await communityTextProblem(env, name + " " + description);
+  if (problem) return json({ error: "NotAllowed", message: problem }, 400, cors);
+  await ensureCommunityTables(env);
+  const owned = await env.DB.prepare("SELECT COUNT(*) AS n FROM communities WHERE owner_id=?").bind(user.id).first();
+  if (owned.n >= 10 && !user.is_admin) return json({ error: "TooManyCommunities", message: "You already own 10 communities." }, 400, cors);
+  const isPublic = body && body.isPublic === false ? 0 : 1;
+  const result = await env.DB.prepare("INSERT INTO communities (name,description,icon,owner_id,is_public) VALUES (?,?,?,?,?)")
+    .bind(name, description, cleanCommunityIcon(body && body.icon), user.id, isPublic).run();
+  const id = result.meta.last_row_id;
+  await env.DB.prepare("INSERT INTO community_members (community_id,user_id,role) VALUES (?,?,'owner')").bind(id, user.id).run();
+  const ch = await env.DB.prepare("INSERT INTO community_channels (community_id,name,topic,created_by) VALUES (?,'general','Say g''day!',?)").bind(id, user.id).run();
+  const invite = await makeInvite(env, id, user.id);
+  return json({ ok: true, id, channelId: ch.meta.last_row_id, inviteCode: invite,
+    invitePath: `/community?invite=${invite}` }, 201, cors);
+}
+async function v1CommunityGet(request, env, url, cors) {
+  await ensureCommunityTables(env);
+  let id = url.searchParams.get("id");
+  const invite = cleanString(url.searchParams.get("invite"), 64);
+  let viaInvite = false;
+  if (!id && invite) {
+    const row = await env.DB.prepare("SELECT community_id FROM community_invites WHERE code=? AND revoked=0").bind(invite).first();
+    if (!row) return json({ error: "InviteNotFound", message: "That invite link isn't valid any more." }, 404, cors);
+    id = row.community_id; viaInvite = true;
+  }
+  const ctx = await communityContext(request, env, cors, id, { invitePreview: viaInvite });
+  if (ctx.error) return ctx.error;
+  const { community, member, staff } = ctx;
+  const { results: channels } = await env.DB.prepare(
+    "SELECT id,name,topic FROM community_channels WHERE community_id=? ORDER BY id").bind(community.id).all();
+  let members = [];
+  if (member || staff) {
+    const rows = await env.DB.prepare(`SELECT u.id, u.username, m.role FROM community_members m
+      JOIN users u ON u.id=m.user_id WHERE m.community_id=?
+      ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'mod' THEN 1 ELSE 2 END, u.username LIMIT 500`).bind(community.id).all();
+    members = rows.results;
+  }
+  const banned = ctx.me ? Boolean(await env.DB.prepare("SELECT 1 AS x FROM community_bans WHERE community_id=? AND user_id=?").bind(community.id, ctx.me.id).first()) : false;
+  return json({ community: communityShape(community, {
+      isMember: Boolean(member), myRole: member ? member.role : null, isStaff: staff, banned,
+      inviteCode: member || staff ? await currentInvite(env, community.id) : null }),
+    channels, members }, 200, cors);
+}
+async function joinCommunity(env, community, user, cors) {
+  const banned = await env.DB.prepare("SELECT 1 AS x FROM community_bans WHERE community_id=? AND user_id=?").bind(community.id, user.id).first();
+  if (banned) return json({ error: "BannedFromCommunity", message: "You've been banned from this community." }, 403, cors);
+  await env.DB.prepare("INSERT OR IGNORE INTO community_members (community_id,user_id,role) VALUES (?,?,'member')").bind(community.id, user.id).run();
+  return json({ ok: true, id: community.id }, 200, cors);
+}
+async function v1CommunityJoin(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const limited = await rateLimit(request, env, cors, "community-join", 30, 3600, String(user.id)); if (limited) return limited;
+  const body = await readJson(request); await ensureCommunityTables(env);
+  const code = cleanString(body && (body.invite ?? body.code), 64);
+  if (code || url.pathname.endsWith("joininvite")) {
+    const row = await env.DB.prepare("SELECT community_id FROM community_invites WHERE code=? AND revoked=0").bind(code).first();
+    if (!row) return json({ error: "InviteNotFound", message: "That invite link isn't valid any more." }, 404, cors);
+    const community = await fetchCommunity(env, row.community_id);
+    if (!community) return json({ error: "CommunityNotFound" }, 404, cors);
+    return joinCommunity(env, community, user, cors);
+  }
+  const community = await fetchCommunity(env, body && (body.id ?? body.communityId));
+  if (!community || !community.is_public) return json({ error: "CommunityNotFound" }, 404, cors);
+  return joinCommunity(env, community, user, cors);
+}
+async function v1CommunityLeave(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const ctx = await communityContext(request, env, cors, body && (body.id ?? body.communityId), { user, member: true });
+  if (ctx.error) return ctx.error;
+  if (ctx.community.owner_id === user.id)
+    return json({ error: "OwnerCannotLeave", message: "Owners can't leave. Delete the community instead, or ask an admin." }, 400, cors);
+  await env.DB.prepare("DELETE FROM community_members WHERE community_id=? AND user_id=?").bind(ctx.community.id, user.id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1CommunityUpdate(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const ctx = await communityContext(request, env, cors, body && (body.id ?? body.communityId), { user });
+  if (ctx.error) return ctx.error;
+  if (ctx.community.owner_id !== user.id && !ctx.staff) return json({ error: "NotAllowed" }, 403, cors);
+  const name = cleanString(body && body.name, 60) || ctx.community.name;
+  const description = body && typeof body.description === "string" ? cleanString(body.description, 500) : ctx.community.description;
+  const problem = await communityTextProblem(env, name + " " + description);
+  if (problem) return json({ error: "NotAllowed", message: problem }, 400, cors);
+  await env.DB.prepare("UPDATE communities SET name=?, description=?, icon=?, is_public=? WHERE id=?")
+    .bind(name, description, body && body.icon !== undefined ? cleanCommunityIcon(body.icon) : ctx.community.icon,
+      body && body.isPublic === false ? 0 : body && body.isPublic === true ? 1 : ctx.community.is_public, ctx.community.id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function deleteCommunityRows(env, id) {
+  for (const t of ["community_messages","community_channels","community_members","community_bans","community_invites"])
+    await env.DB.prepare(`DELETE FROM ${t} WHERE community_id=?`).bind(id).run();
+  await env.DB.prepare("DELETE FROM communities WHERE id=?").bind(id).run();
+}
+async function v1CommunityDelete(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const ctx = await communityContext(request, env, cors, body && (body.id ?? body.communityId), { user });
+  if (ctx.error) return ctx.error;
+  if (ctx.community.owner_id !== user.id && !ctx.staff) return json({ error: "NotAllowed" }, 403, cors);
+  await deleteCommunityRows(env, ctx.community.id);
+  return json({ ok: true }, 200, cors);
+}
+async function v1CommunityInviteRegen(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const ctx = await communityContext(request, env, cors, body && (body.id ?? body.communityId), { user, member: true });
+  if (ctx.error) return ctx.error;
+  if (!canModerateCommunity(ctx)) return json({ error: "NotAllowed" }, 403, cors);
+  await env.DB.prepare("UPDATE community_invites SET revoked=1 WHERE community_id=?").bind(ctx.community.id).run();
+  const code = await makeInvite(env, ctx.community.id, user.id);
+  return json({ ok: true, inviteCode: code, invitePath: `/community?invite=${code}` }, 200, cors);
+}
+async function v1CommunityChannelCreate(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const ctx = await communityContext(request, env, cors, body && (body.communityId ?? body.id), { user, member: true });
+  if (ctx.error) return ctx.error;
+  if (!canModerateCommunity(ctx)) return json({ error: "NotAllowed", message: "Only the owner and mods can add channels." }, 403, cors);
+  const name = cleanString(body && body.name, 32).toLowerCase().replace(/^#+/, "").replace(/[^a-z0-9\- ]/g, "").trim().replace(/\s+/g, "-");
+  if (!name) return json({ error: "NameRequired", message: "Channel names use letters, numbers and dashes." }, 400, cors);
+  const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM community_channels WHERE community_id=?").bind(ctx.community.id).first();
+  if (count.n >= 20) return json({ error: "TooManyChannels" }, 400, cors);
+  try {
+    const r = await env.DB.prepare("INSERT INTO community_channels (community_id,name,topic,created_by) VALUES (?,?,?,?)")
+      .bind(ctx.community.id, name, cleanString(body && body.topic, 200), user.id).run();
+    return json({ ok: true, channel: { id: r.meta.last_row_id, name } }, 201, cors);
+  } catch { return json({ error: "ChannelExists", message: "A channel with that name already exists." }, 400, cors); }
+}
+async function v1CommunityChannelDelete(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const ctx = await communityContext(request, env, cors, body && (body.communityId ?? body.id), { user, member: true });
+  if (ctx.error) return ctx.error;
+  if (ctx.community.owner_id !== user.id && !ctx.staff) return json({ error: "NotAllowed" }, 403, cors);
+  const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM community_channels WHERE community_id=?").bind(ctx.community.id).first();
+  if (count.n <= 1) return json({ error: "LastChannel", message: "A community needs at least one channel." }, 400, cors);
+  const channelId = Number(body && body.channelId);
+  await env.DB.prepare("DELETE FROM community_messages WHERE community_id=? AND channel_id=?").bind(ctx.community.id, channelId).run();
+  await env.DB.prepare("DELETE FROM community_channels WHERE community_id=? AND id=?").bind(ctx.community.id, channelId).run();
+  return json({ ok: true }, 200, cors);
+}
+function communityMessageShape(r) {
+  return { id: r.id, channelId: r.channel_id, communityId: r.community_id,
+    author: r.author, authorId: r.user_id, role: r.author_role || "member",
+    body: r.deleted ? "" : r.body, deleted: Boolean(r.deleted), createdAt: r.created_at };
+}
+async function v1CommunityMessages(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const ctx = await communityContext(request, env, cors, url.searchParams.get("communityId"), { user, member: true });
+  if (ctx.error) return ctx.error;
+  const channelId = Number(url.searchParams.get("channelId"));
+  const channel = await env.DB.prepare("SELECT * FROM community_channels WHERE id=? AND community_id=?").bind(channelId, ctx.community.id).first();
+  if (!channel) return json({ error: "ChannelNotFound" }, 404, cors);
+  const after = Number(url.searchParams.get("after") || 0);
+  const base = `SELECT msg.*, u.username AS author, m.role AS author_role FROM community_messages msg
+    JOIN users u ON u.id=msg.user_id LEFT JOIN community_members m ON m.community_id=msg.community_id AND m.user_id=msg.user_id
+    WHERE msg.channel_id=?`;
+  let results;
+  if (after > 0) {
+    results = (await env.DB.prepare(base + " AND msg.id>? ORDER BY msg.id ASC LIMIT 100").bind(channelId, after).all()).results;
+  } else {
+    results = (await env.DB.prepare(base + " ORDER BY msg.id DESC LIMIT 100").bind(channelId).all()).results.reverse();
+  }
+  return json({ messages: results.map(communityMessageShape) }, 200, cors);
+}
+async function v1CommunitySend(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const limited = await rateLimit(request, env, cors, "community-chat", 20, 60, String(user.id)); if (limited) return limited;
+  const body = await readJson(request);
+  const ctx = await communityContext(request, env, cors, body && body.communityId, { user, member: true });
+  if (ctx.error) return ctx.error;
+  if (!ctx.member) return json({ error: "JoinCommunityFirst" }, 403, cors); // staff must join to chat
+  const channelId = Number(body && body.channelId);
+  const channel = await env.DB.prepare("SELECT * FROM community_channels WHERE id=? AND community_id=?").bind(channelId, ctx.community.id).first();
+  if (!channel) return json({ error: "ChannelNotFound" }, 404, cors);
+  const text = cleanString(body && (body.body ?? body.text ?? body.message), 500);
+  if (!text) return json({ error: "MessageCannotBeEmpty" }, 400, cors);
+  const problem = await communityTextProblem(env, text);
+  if (problem) return json({ error: "NotAllowed", message: problem }, 400, cors);
+  const r = await env.DB.prepare("INSERT INTO community_messages (community_id,channel_id,user_id,body) VALUES (?,?,?,?)")
+    .bind(ctx.community.id, channelId, user.id, text).run();
+  const row = await env.DB.prepare("SELECT * FROM community_messages WHERE id=?").bind(r.meta.last_row_id).first();
+  return json({ ok: true, message: communityMessageShape({ ...row, author: user.username, author_role: ctx.member.role }) }, 201, cors);
+}
+async function v1CommunityMessageDelete(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request); await ensureCommunityTables(env);
+  const msg = await env.DB.prepare("SELECT * FROM community_messages WHERE id=?").bind(Number(body && (body.id ?? body.messageId))).first();
+  if (!msg) return json({ error: "MessageNotFound" }, 404, cors);
+  const ctx = await communityContext(request, env, cors, msg.community_id, { user });
+  if (ctx.error) return ctx.error;
+  if (msg.user_id !== user.id && !canModerateCommunity(ctx)) return json({ error: "NotAllowed" }, 403, cors);
+  await env.DB.prepare("UPDATE community_messages SET deleted=1, body='' WHERE id=?").bind(msg.id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1CommunityReport(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const limited = await rateLimit(request, env, cors, "report", 20, 3600, String(user.id)); if (limited) return limited;
+  const body = await readJson(request); await ensureCommunityTables(env); await ensureAccountColumns(env);
+  const reason = cleanString(body && (body.reason ?? body.report), 1000);
+  if (!reason) return json({ error: "ReasonRequired", message: "Tell the mods what happened." }, 400, cors);
+  let type = "community", target = "";
+  if (body && body.messageId) {
+    const msg = await env.DB.prepare("SELECT * FROM community_messages WHERE id=?").bind(Number(body.messageId)).first();
+    if (!msg) return json({ error: "MessageNotFound" }, 404, cors);
+    if (msg.user_id === user.id) return json({ error: "CannotReportSelf" }, 400, cors);
+    type = "community_message"; target = String(msg.id);
+    const author = await env.DB.prepare("SELECT username FROM users WHERE id=?").bind(msg.user_id).first();
+    await env.DB.prepare("INSERT INTO reports (type,target_id,reporter_id,reason) VALUES (?,?,?,?)")
+      .bind(type, target, user.id, `[community ${msg.community_id}, channel ${msg.channel_id}, author ${author ? author.username : msg.user_id}] ${msg.deleted ? "(deleted) " : ""}${msg.body.slice(0, 300)} — ${reason}`).run();
+  } else if (body && body.username) {
+    const t = await targetUser(env, cleanString(body.username, 64));
+    if (!t) return json({ error: "UserNotFound" }, 404, cors);
+    if (t.id === user.id) return json({ error: "CannotReportSelf" }, 400, cors);
+    type = "user"; target = t.username;
+    await env.DB.prepare("INSERT INTO reports (type,target_id,reporter_id,reason) VALUES (?,?,?,?)")
+      .bind(type, target, user.id, `[community ${cleanString(body.communityId, 16)}] ${reason}`).run();
+  } else {
+    const ctx = await communityContext(request, env, cors, body && (body.communityId ?? body.id), { user });
+    if (ctx.error) return ctx.error;
+    target = String(ctx.community.id);
+    await env.DB.prepare("INSERT INTO reports (type,target_id,reporter_id,reason) VALUES (?,?,?,?)")
+      .bind(type, target, user.id, `[${ctx.community.name}] ${reason}`).run();
+  }
+  return json({ ok: true }, 201, cors);
+}
+async function v1CommunityMemberAction(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const ctx = await communityContext(request, env, cors, body && (body.communityId ?? body.id), { user, member: true });
+  if (ctx.error) return ctx.error;
+  if (!canModerateCommunity(ctx)) return json({ error: "NotAllowed" }, 403, cors);
+  const action = url.pathname.split("/").pop(); // kick | ban | unban | role
+  const target = await targetUser(env, cleanString(body && body.username, 64));
+  if (!target) return json({ error: "UserNotFound" }, 404, cors);
+  if (target.id === ctx.community.owner_id) return json({ error: "CannotTouchOwner" }, 400, cors);
+  if (target.id === user.id) return json({ error: "CannotTouchSelf" }, 400, cors);
+  const targetMember = await communityMembership(env, ctx.community.id, target.id);
+  const actorIsOwner = ctx.community.owner_id === user.id;
+  if (!actorIsOwner && !ctx.staff && targetMember && targetMember.role === "mod")
+    return json({ error: "NotAllowed", message: "Mods can't kick, ban or change other mods. Ask the owner." }, 403, cors);
+  if (action === "role") {
+    if (!actorIsOwner && !ctx.staff) return json({ error: "NotAllowed", message: "Only the owner can change roles." }, 403, cors);
+    const role = body && body.role === "mod" ? "mod" : "member";
+    if (!targetMember) return json({ error: "NotAMember" }, 400, cors);
+    await env.DB.prepare("UPDATE community_members SET role=? WHERE community_id=? AND user_id=?").bind(role, ctx.community.id, target.id).run();
+  } else if (action === "kick") {
+    await env.DB.prepare("DELETE FROM community_members WHERE community_id=? AND user_id=?").bind(ctx.community.id, target.id).run();
+  } else if (action === "ban") {
+    await env.DB.prepare("INSERT OR IGNORE INTO community_bans (community_id,user_id,banned_by) VALUES (?,?,?)").bind(ctx.community.id, target.id, user.id).run();
+    await env.DB.prepare("DELETE FROM community_members WHERE community_id=? AND user_id=?").bind(ctx.community.id, target.id).run();
+  } else if (action === "unban") {
+    await env.DB.prepare("DELETE FROM community_bans WHERE community_id=? AND user_id=?").bind(ctx.community.id, target.id).run();
+  } else return json({ error: "NotFound" }, 404, cors);
   return json({ ok: true }, 200, cors);
 }
