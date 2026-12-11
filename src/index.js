@@ -31,7 +31,8 @@ export default {
       }
       return await route.handler(request, env, url, cors, route.params);
     } catch (err) {
-      console.error(err);
+      console.error(JSON.stringify({ level: "error", route: url.pathname, method: request.method, message: String(err && err.message || err) }));
+      await logError(env, request, err).catch(() => {});
       return json({ error: "Internal server error" }, 500, cors);
     }
   },
@@ -39,7 +40,8 @@ export default {
 
 function matchRoute(method, path) {
   const routes = [
-    ["GET", /^\/api\/health$/, "health", health],
+    ["GET", /^\/(?:api\/)?health$/, "health", health],
+    ["GET", /^\/$/, "root", health],
     ["POST", /^\/api\/auth\/register$/, "register", register],
     ["POST", /^\/api\/auth\/login$/, "login", login],
     ["POST", /^\/api\/auth\/logout$/, "logout", logout],
@@ -51,6 +53,7 @@ function matchRoute(method, path) {
     ["DELETE", /^\/api\/projects\/(\d+)$/, "deleteProject", deleteProject],
     ["GET", /^\/api\/projects\/(\d+)\/comments$/, "listComments", listComments],
     ["POST", /^\/api\/projects\/(\d+)\/comments$/, "createComment", createComment],
+    ["DELETE", /^\/api\/projects\/(\d+)\/comments\/(\d+)$/, "deleteComment", deleteComment],
     ["POST", /^\/api\/projects\/(\d+)\/like$/, "toggleLike", (r, e, u, c, p) => toggleReaction(r, e, u, c, p, "likes")],
     ["POST", /^\/api\/projects\/(\d+)\/favourite$/, "toggleFavourite", (r, e, u, c, p) => toggleReaction(r, e, u, c, p, "favourites")],
     ["POST", /^\/api\/uploads\/presign$/, "presignUpload", presignUpload],
@@ -78,7 +81,7 @@ function matchRoute(method, path) {
     ["POST", /^\/api\/v1\/users\/passwordlogin$/, "v1login", v1PasswordLogin],
     ["GET", /^\/api\/v1\/users\/(?:loginoauthaccount|createoauthaccount)$/, "oauthstart", oauthStart],
     ["GET", /^\/api\/v1\/users\/oauthcallback$/, "oauthcallback", oauthCallback],
-    ["GET", /^\/api\/v1\/users\/scratchcallback$/, "scratchcallback", scratchCallback],
+    ["GET", /^\/api\/v1\/users\/scratchcallback$/, "scratchgone", scratchGone],
     ["GET", /^\/api\/v1\/users\/gettokenfromonetimecode$/, "ott", getTokenFromOneTimeCode],
     ["POST", /^\/api\/v1\/users\/logout$/, "v1logout", logout],
     ["GET", /^\/api\/v1\/users\/userfromcode$/, "v1fromcode", v1UserFromCode],
@@ -140,6 +143,24 @@ function matchRoute(method, path) {
     ["POST", /^\/api\/v1\/projects\/(?:manualfeature|setCanBeFeatured|softreject|hardreject|restore|modmessage|modresponse|deletemodmessage|deletethumb|dispute)$/, "projadmin", v1ProjectAdminAction],
     ["GET", /^\/api\/v1\/projects\/getuserstatewrapper$/, "userstate", (r,e,u,c)=>json({loved:false,favourited:false,voted:false},200,c)],
     ["POST", /^\/api\/v1\/projects\/interactions\/(\w+)Toggle$/, "interact", v1Interaction],
+    ["GET", /^\/api\/v1\/projects\/comments$/, "v1comments", v1ListComments],
+    ["POST", /^\/api\/v1\/projects\/comments$/, "v1addcomment", v1AddComment],
+    ["POST", /^\/api\/v1\/projects\/deletecomment$/, "v1delcomment", v1DeleteComment],
+    ["GET", /^\/api\/v1\/projects\/download$/, "v1download", v1DownloadProject],
+    ["GET", /^\/api\/v1\/projects\/downloadHardReject$/, "v1downloadhard", v1DownloadHardReject],
+    ["POST", /^\/api\/v1\/projects\/accesstoken$/, "accesstoken", v1ProjectAccessToken],
+    ["POST", /^\/api\/v1\/users\/deleteownaccount$/, "deleteown", v1DeleteOwnAccount],
+    ["GET", /^\/api\/v1\/admin\/errors$/, "adminerrors", v1AdminErrors],
+    ["GET", /^\/api\/v1\/admin\/export$/, "adminexport", v1AdminExport],
+    ["GET", /^\/api\/v1\/studios\/list$/, "studiolist", v1StudioList],
+    ["GET", /^\/api\/v1\/studios\/search$/, "studiosearch", v1StudioList],
+    ["GET", /^\/api\/v1\/studios\/get$/, "studioget", v1StudioGet],
+    ["POST", /^\/api\/v1\/studios\/create$/, "studiocreate", v1StudioCreate],
+    ["POST", /^\/api\/v1\/studios\/join$/, "studiojoin", v1StudioJoinLeave],
+    ["POST", /^\/api\/v1\/studios\/leave$/, "studioleave", v1StudioJoinLeave],
+    ["POST", /^\/api\/v1\/studios\/addproject$/, "studioadd", v1StudioAddProject],
+    ["POST", /^\/api\/v1\/studios\/removeproject$/, "studioremove", v1StudioRemoveProject],
+    ["POST", /^\/api\/v1\/studios\/delete$/, "studiodelete", v1StudioDelete],
   ];
   for (const [m, pattern, name, handler] of routes) {
     if (m !== method) continue;
@@ -250,22 +271,96 @@ async function createSession(env, userId) {
 async function currentUser(request, env) {
   const auth = request.headers.get("Authorization") || "";
   const token = auth.startsWith("Bearer ") && auth.length > 7 ? auth.slice(7) : getSessionToken(request);
-  if (!token) return null;
-  const tokenHash = await sha256Hex(token);
-  const row = await env.DB.prepare(
-    `SELECT u.id, u.username, u.email, u.created_at, u.is_admin
-       FROM sessions s JOIN users u ON u.id = s.user_id
-      WHERE s.token_hash = ? AND s.expires_at > datetime('now')`
-  ).bind(tokenHash).first();
-  return row || null;
+  if (token) {
+    const tokenHash = await sha256Hex(token);
+    const row = await env.DB.prepare(
+      `SELECT u.id, u.username, u.email, u.created_at, u.is_admin
+         FROM sessions s JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = ? AND s.expires_at > datetime('now')`
+    ).bind(tokenHash).first();
+    if (row) return row;
+  }
+  // Short-lived, project-scoped access token (editor loading a private
+  // project from a different origin). Only honoured via ?bauth= and the
+  // project id is checked in visibleProject()/v1GetProject().
+  try {
+    const bauth = new URL(request.url).searchParams.get("bauth");
+    if (bauth) {
+      await ensurePart3Tables(env);
+      const row = await env.DB.prepare(
+        `SELECT u.id, u.username, u.email, u.created_at, u.is_admin, a.project_id AS access_project_id
+           FROM access_tokens a JOIN users u ON u.id = a.user_id
+          WHERE a.token_hash = ? AND a.expires_at > ?`
+      ).bind(await sha256Hex(bauth), new Date().toISOString()).first();
+      if (row) return row;
+    }
+  } catch {}
+  return null;
+}
+async function isBanned(env, userId) {
+  try {
+    await ensureAccountColumns(env);
+    const u = await env.DB.prepare("SELECT banned, unban_time FROM users WHERE id=?").bind(userId).first();
+    if (!u || !u.banned) return false;
+    if (u.unban_time && u.unban_time < Date.now()) {
+      await env.DB.prepare("UPDATE users SET banned=0, ban_reason='', unban_time=0 WHERE id=?").bind(userId).run();
+      return false;
+    }
+    return true;
+  } catch { return false; }
 }
 
 async function requireUser(request, env, cors) {
   const user = await currentUser(request, env);
   if (!user) return { error: json({ error: "Login required" }, 401, cors) };
+  if (user.access_project_id) return { error: json({ error: "Login required" }, 401, cors) };
+  if (await isBanned(env, user.id)) return { error: json({ error: "AccountSuspended" }, 403, cors) };
   return { user };
 }
 
+// ---------- rate limiting + error log (part 3) ----------
+let part3TablesReady = false;
+async function ensurePart3Tables(env) {
+  if (part3TablesReady) return;
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS rate_limits (key TEXT PRIMARY KEY, window_start INTEGER NOT NULL, count INTEGER NOT NULL DEFAULT 0)").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS error_log (id INTEGER PRIMARY KEY AUTOINCREMENT, route TEXT NOT NULL, method TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS access_tokens (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, project_id INTEGER NOT NULL, expires_at TEXT NOT NULL)").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS studios (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', owner_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS studio_members (studio_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY(studio_id,user_id))").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS studio_projects (studio_id INTEGER NOT NULL, project_id INTEGER NOT NULL, added_by INTEGER NOT NULL, PRIMARY KEY(studio_id,project_id))").run();
+  part3TablesReady = true;
+}
+async function logError(env, request, err) {
+  if (!env.DB) return;
+  await ensurePart3Tables(env);
+  const url = new URL(request.url);
+  await env.DB.prepare("INSERT INTO error_log (route, method, message) VALUES (?,?,?)")
+    .bind(url.pathname.slice(0, 200), request.method, String(err && err.message || err).slice(0, 500)).run();
+  await env.DB.prepare("DELETE FROM error_log WHERE id NOT IN (SELECT id FROM error_log ORDER BY id DESC LIMIT 200)").run();
+}
+// Returns a 429 Response when over the limit, else null. Key is hashed so
+// raw IPs are not stored. Limits are generous so normal use (and the admin)
+// is not locked out; Turnstile already guards the auth forms.
+async function rateLimit(request, env, cors, bucket, limit, windowSeconds, extra = "") {
+  try {
+    await ensurePart3Tables(env);
+    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    const key = await sha256Hex(`${bucket}:${ip}:${extra}`);
+    const now = Math.floor(Date.now() / 1000);
+    const row = await env.DB.prepare("SELECT window_start, count FROM rate_limits WHERE key=?").bind(key).first();
+    if (!row || now - row.window_start >= windowSeconds) {
+      await env.DB.prepare("INSERT INTO rate_limits (key, window_start, count) VALUES (?,?,1) ON CONFLICT(key) DO UPDATE SET window_start=excluded.window_start, count=1").bind(key, now).run();
+      return null;
+    }
+    if (row.count >= limit) {
+      return json({ error: "TooManyRequests", message: "Slow down a bit and try again soon." }, 429,
+        { ...cors, "Retry-After": String(Math.max(1, windowSeconds - (now - row.window_start))) });
+    }
+    await env.DB.prepare("UPDATE rate_limits SET count=count+1 WHERE key=?").bind(key).run();
+    return null;
+  } catch { return null; }
+}
+function escapeLike(q) { return String(q || "").replace(/[\\%_]/g, c => "\\" + c); }
 function publicUser(user) {
   return { id: user.id, username: user.username, email: user.email, createdAt: user.created_at };
 }
@@ -277,6 +372,7 @@ function health(request, env, url, cors) {
 }
 
 async function register(request, env, url, cors) {
+  const limited = await rateLimit(request, env, cors, "signup", 10, 3600); if (limited) return limited;
   const body = await readJson(request);
   if (!body) return json({ error: "Invalid JSON" }, 400, cors);
   const username = cleanString(body.username, 24);
@@ -309,6 +405,7 @@ async function register(request, env, url, cors) {
 }
 
 async function login(request, env, url, cors) {
+  const limited = await rateLimit(request, env, cors, "login", 30, 900); if (limited) return limited;
   const body = await readJson(request);
   if (!body) return json({ error: "Invalid JSON" }, 400, cors);
   const identifier = cleanString(body.usernameOrEmail || body.username || body.email, 254);
@@ -324,6 +421,7 @@ async function login(request, env, url, cors) {
   if (!timingSafeEqual(hash, user.password_hash)) {
     return json({ error: "Invalid login details" }, 401, cors);
   }
+  if (await isBanned(env, user.id)) return json({ error: "AccountSuspended" }, 403, cors);
 
   const token = await createSession(env, user.id);
   return json({ user: publicUser(user) }, 200, { ...cors, "Set-Cookie": sessionCookie(token) });
@@ -407,9 +505,16 @@ async function getProject(request, env, url, cors, [id]) {
             (SELECT COUNT(*) FROM likes l WHERE l.project_id = p.id) AS like_count,
             (SELECT COUNT(*) FROM favourites f WHERE f.project_id = p.id) AS favourite_count
        FROM projects p JOIN users u ON u.id = p.user_id
-      WHERE p.id = ? AND p.is_public = 1`
+      WHERE p.id = ?`
   ).bind(Number(id)).first();
   if (!project) return json({ error: "Project not found" }, 404, cors);
+  if (project.is_public !== 1) {
+    const user = await currentUser(request, env);
+    const ok = user && (user.id === project.user_id || user.is_admin) &&
+      (!user.access_project_id || user.access_project_id === project.id);
+    if (!ok) return json({ error: "Project not found" }, 404, cors);
+  }
+  delete project.storage_key; delete project.thumbnail_key; delete project.assets_json;
   return json({ project }, 200, cors);
 }
 
@@ -440,6 +545,10 @@ async function updateProject(request, env, url, cors, [id]) {
 async function deleteProject(request, env, url, cors, [id]) {
   const { user, error } = await requireUser(request, env, cors);
   if (error) return error;
+  await ensureProjectColumns(env);
+  const existing = await env.DB.prepare("SELECT * FROM projects WHERE id=? AND user_id=?").bind(Number(id), user.id).first();
+  if (!existing) return json({ error: "Project not found" }, 404, cors);
+  await deleteProjectFiles(env, existing);
   const result = await env.DB.prepare("DELETE FROM projects WHERE id = ? AND user_id = ?")
     .bind(Number(id), user.id)
     .run();
@@ -448,6 +557,8 @@ async function deleteProject(request, env, url, cors, [id]) {
 }
 
 async function listComments(request, env, url, cors, [id]) {
+  const project = await visibleProject(request, env, id);
+  if (!project) return json({ error: "Project not found" }, 404, cors);
   const { results } = await env.DB.prepare(
     `SELECT c.id, c.body, c.created_at, u.username AS author
        FROM comments c JOIN users u ON u.id = c.user_id
@@ -461,8 +572,8 @@ async function listComments(request, env, url, cors, [id]) {
 async function createComment(request, env, url, cors, [id]) {
   const { user, error } = await requireUser(request, env, cors);
   if (error) return error;
-  const project = await env.DB.prepare("SELECT id FROM projects WHERE id = ? AND is_public = 1")
-    .bind(Number(id)).first();
+  const limited = await rateLimit(request, env, cors, "comment", 30, 600, String(user.id)); if (limited) return limited;
+  const project = await visibleProject(request, env, id);
   if (!project) return json({ error: "Project not found" }, 404, cors);
   const body = await readJson(request);
   const text = body ? cleanString(body.body, 1000) : "";
@@ -473,11 +584,19 @@ async function createComment(request, env, url, cors, [id]) {
   return json({ comment: { id: result.meta.last_row_id, body: text, author: user.username } }, 201, cors);
 }
 
+async function deleteComment(request, env, url, cors, [id, commentId]) {
+  const { user, error } = await requireUser(request, env, cors);
+  if (error) return error;
+  const comment = await env.DB.prepare("SELECT * FROM comments WHERE id=? AND project_id=?").bind(Number(commentId), Number(id)).first();
+  if (!comment) return json({ error: "Comment not found" }, 404, cors);
+  if (comment.user_id !== user.id && !user.is_admin) return json({ error: "Comment not found" }, 404, cors);
+  await env.DB.prepare("DELETE FROM comments WHERE id=?").bind(comment.id).run();
+  return json({ ok: true }, 200, cors);
+}
 async function toggleReaction(request, env, url, cors, [id], table) {
   const { user, error } = await requireUser(request, env, cors);
   if (error) return error;
-  const project = await env.DB.prepare("SELECT id FROM projects WHERE id = ? AND is_public = 1")
-    .bind(Number(id)).first();
+  const project = await visibleProject(request, env, id);
   if (!project) return json({ error: "Project not found" }, 404, cors);
 
   // Table name comes only from the fixed route definitions above.
@@ -509,37 +628,55 @@ function v1ProjectShape(p) {
     author: { id: p.user_id, username: p.author },
     date: Date.parse(String(p.created_at).replace(" ", "T") + "Z") || 0,
     lastUpdate: Date.parse(String(p.updated_at).replace(" ", "T") + "Z") || 0,
-    featured: false, loves: p.like_count || 0, votes: p.like_count || 0, views: p.views || 0,
+    featured: Boolean(p.featured), loves: p.like_count || 0, votes: p.like_count || 0, views: p.views || 0,
     public: p.is_public === 1, private: p.is_public !== 1,
-    remix: p.remix_of || 0, softRejected: false, hardRejected: false,
+    remix: p.remix_of || 0, softRejected: p.rejected === 1, hardRejected: p.rejected === 2,
   };
 }
-async function v1FetchProjects(env, { author = null, query = null, limit = 20, offset = 0 } = {}) {
+async function v1FetchProjects(env, { author = null, query = null, limit = 20, offset = 0, type = null, reverse = false, includePrivateFor = null } = {}) {
+  await ensureProjectColumns(env);
   let sql = `SELECT p.*, u.username AS author,
     (SELECT COUNT(*) FROM likes l WHERE l.project_id=p.id) AS like_count
-    FROM projects p JOIN users u ON u.id=p.user_id WHERE p.is_public=1`;
+    FROM projects p JOIN users u ON u.id=p.user_id WHERE p.rejected=0`;
   const binds = [];
+  if (includePrivateFor && author) {
+    sql += " AND (p.is_public=1 OR p.user_id=?)"; binds.push(includePrivateFor);
+  } else sql += " AND p.is_public=1";
   if (author) { sql += " AND u.username=? COLLATE NOCASE"; binds.push(author); }
-  if (query) { sql += " AND p.title LIKE ?"; binds.push(`%${query}%`); }
-  sql += " ORDER BY p.created_at DESC LIMIT ? OFFSET ?";
+  if (query) {
+    sql += " AND (p.title LIKE ? ESCAPE '\\' OR p.description LIKE ? ESCAPE '\\' OR u.username LIKE ? ESCAPE '\\')";
+    const like = `%${escapeLike(query)}%`; binds.push(like, like, like);
+  }
+  if (type === "featured") sql += " AND p.featured=1";
+  const dir = reverse ? "ASC" : "DESC";
+  const order = type === "views" ? `p.views ${dir}` : (type === "votes" || type === "loves") ? `like_count ${dir}` : `p.created_at ${dir}`;
+  sql += ` ORDER BY ${order} LIMIT ? OFFSET ?`;
   binds.push(limit, offset);
   const { results } = await env.DB.prepare(sql).bind(...binds).all();
   return results.map(v1ProjectShape);
 }
 async function v1Frontpage(request, env, url, cors) {
   const latest = await v1FetchProjects(env, { limit: 20 });
-  return json({ latest, featured: [], voted: latest, viewed: latest, tagged: [], suggested: [], selectedTag: "", blocked: [] }, 200, cors);
+  const featured = await v1FetchProjects(env, { limit: 20, type: "featured" });
+  const voted = await v1FetchProjects(env, { limit: 20, type: "loves" });
+  const viewed = await v1FetchProjects(env, { limit: 20, type: "views" });
+  return json({ latest, featured, voted, viewed, tagged: [], suggested: [], selectedTag: "", blocked: [] }, 200, cors);
 }
 async function v1ProjectList(request, env, url, cors) {
   const page = Math.max(parseInt(url.searchParams.get("page") || "0", 10) || 0, 0);
   const author = url.searchParams.get("authorUsername");
   const query = url.searchParams.get("query");
-  const list = await v1FetchProjects(env, { author, query: author ? null : query, limit: 20, offset: page * 20 });
+  const me = await currentUser(request, env);
+  const includePrivateFor = me && author && me.username.toLowerCase() === String(author).toLowerCase() ? me.id : null;
+  const list = await v1FetchProjects(env, { author, query: author ? null : query, limit: 20, offset: page * 20,
+    type: url.searchParams.get("type"), reverse: url.searchParams.get("reverse") === "true", includePrivateFor });
   return json(list, 200, cors);
 }
 async function v1SearchUsers(request, env, url, cors) {
-  const q = url.searchParams.get("query") || "";
-  const { results } = await env.DB.prepare("SELECT id, username FROM users WHERE username LIKE ? LIMIT 20").bind(`%${q}%`).all();
+  const q = cleanString(url.searchParams.get("query"), 64);
+  const page = Math.max(parseInt(url.searchParams.get("page") || "0", 10) || 0, 0);
+  await ensureAccountColumns(env);
+  const { results } = await env.DB.prepare("SELECT id, username FROM users WHERE username LIKE ? ESCAPE '\\' AND private_profile=0 ORDER BY username LIMIT 20 OFFSET ?").bind(`%${escapeLike(q)}%`, page * 20).all();
   return json(results.map(u => ({ id: u.id, username: u.username, badges: [] })), 200, cors);
 }
 async function v1GetProject(request, env, url, cors) {
@@ -551,12 +688,12 @@ async function v1GetProject(request, env, url, cors) {
     FROM projects p JOIN users u ON u.id=p.user_id WHERE p.id=?`).bind(id).first();
   if (!p) return json({ error: "Project not found" }, 404, cors);
   const user = await currentUser(request, env);
-  const canSee = p.is_public === 1 || (user && (user.id === p.user_id || user.is_admin));
+  const canSee = (p.is_public === 1 && !p.rejected) || (user && (user.id === p.user_id || user.is_admin) && (!user.access_project_id || user.access_project_id === p.id));
   if (!canSee) return json({ error: "Project not found" }, 404, cors);
   if (type === "thumbnail") {
     if (p.thumbnail_key && b2Configured(env)) {
       const res = await b2Get(env, p.thumbnail_key);
-      if (res.ok) return new Response(res.body, { status: 200, headers: { "Content-Type": res.headers.get("Content-Type") || "image/png", "Cache-Control": "public, max-age=3600", ...cors } });
+      if (res.ok) return new Response(res.body, { status: 200, headers: { "Content-Type": res.headers.get("Content-Type") || "image/png", "Cache-Control": p.is_public === 1 ? "public, max-age=3600" : "private, no-store", ...cors } });
     }
     return v1Pfp(request, env, url, cors);
   }
@@ -575,6 +712,7 @@ async function v1Stats(request, env, url, cors) {
   return json({ users: u.n, projects: p.n, totalUsers: u.n, totalProjects: p.n, uploading: true, viewing: true }, 200, cors);
 }
 async function v1CreateAccount(request, env, url, cors) {
+  const limited = await rateLimit(request, env, cors, "signup", 10, 3600); if (limited) return limited;
   const body = await readJson(request);
   if (!body) return json({ error: "InvalidJSON" }, 400, cors);
   const username = cleanString(body.username, 24);
@@ -592,6 +730,7 @@ async function v1CreateAccount(request, env, url, cors) {
   return json({ token, username }, 201, cors);
 }
 async function v1PasswordLogin(request, env, url, cors) {
+  const limited = await rateLimit(request, env, cors, "login", 30, 900); if (limited) return limited;
   const body = await readJson(request);
   if (!body) return json({ error: "InvalidJSON" }, 400, cors);
   const username = cleanString(body.username, 254);
@@ -601,6 +740,7 @@ async function v1PasswordLogin(request, env, url, cors) {
   if (!user) return json({ error: "InvalidLogin" }, 401, cors);
   const { hash } = await hashPassword(password, user.password_salt);
   if (!timingSafeEqual(hash, user.password_hash)) return json({ error: "InvalidLogin" }, 401, cors);
+  if (await isBanned(env, user.id)) return json({ error: "AccountSuspended" }, 403, cors);
   const token = await createSession(env, user.id);
   return json({ token, username: user.username }, 200, cors);
 }
@@ -611,7 +751,7 @@ async function v1UserFromCode(request, env, url, cors) {
   const full = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(user.id).first();
   await ensureAuthTables(env);
   const { results } = await env.DB.prepare("SELECT provider FROM oauth_identities WHERE user_id=?").bind(user.id).all();
-  const loginMethods = ["password", ...results.map(r => r.provider)];
+  const loginMethods = ["password", ...results.map(r => r.provider).filter(p => p !== "scratch")];
   return json({ username: full.username, id: full.id, admin: Boolean(full.is_admin), approver: Boolean(full.is_admin || full.is_mod),
     rank: full.is_admin ? 2 : 1, standing: full.banned ? 4 : 1, email: full.email,
     loginMethods, privateProfile: Boolean(full.private_profile), canFollowingSeeProfile: Boolean(full.can_following_see),
@@ -692,7 +832,8 @@ async function ensureProjectColumns(env) {
     instructions: "TEXT NOT NULL DEFAULT ''", notes: "TEXT NOT NULL DEFAULT ''",
     remix_of: "INTEGER", storage_key: "TEXT", thumbnail_key: "TEXT",
     assets_json: "TEXT NOT NULL DEFAULT '[]'", size_bytes: "INTEGER NOT NULL DEFAULT 0",
-    views: "INTEGER NOT NULL DEFAULT 0",
+    views: "INTEGER NOT NULL DEFAULT 0", featured: "INTEGER NOT NULL DEFAULT 0",
+    can_be_featured: "INTEGER NOT NULL DEFAULT 1", rejected: "INTEGER NOT NULL DEFAULT 0",
   };
   for (const [col, def] of Object.entries(wanted)) {
     if (!have.has(col)) await env.DB.prepare(`ALTER TABLE projects ADD COLUMN ${col} ${def}`).run();
@@ -797,6 +938,7 @@ async function deleteProjectFiles(env, p) {
 async function v1UploadProject(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors);
   if (error) return error;
+  const limited = await rateLimit(request, env, cors, "upload", 30, 3600, String(user.id)); if (limited) return limited;
   if (!b2Configured(env)) return storageNotConfigured(cors);
   await ensureProjectColumns(env);
   const parsed = await readProjectForm(request);
@@ -808,6 +950,11 @@ async function v1UploadProject(request, env, url, cors) {
   const remixRaw = Number(parsed.form.get("remix"));
   const remix = Number.isInteger(remixRaw) && remixRaw > 0 ? remixRaw : null;
   const isPublic = ["true","1"].includes(String(parsed.form.get("private")).toLowerCase()) ? 0 : 1;
+  if (remix) {
+    const target = await env.DB.prepare("SELECT id, user_id, is_public FROM projects WHERE id=?").bind(remix).first();
+    if (!target || (target.is_public !== 1 && target.user_id !== user.id && !user.is_admin))
+      return json({ error: "RemixTargetNotFound" }, 404, cors);
+  }
   const result = await env.DB.prepare(
     `INSERT INTO projects (user_id,title,description,instructions,notes,remix_of,is_public,size_bytes)
      VALUES (?,?,?,?,?,?,?,?)`)
@@ -859,18 +1006,20 @@ async function v1UpdateProject(request, env, url, cors) {
       return json({ error: "StorageError", message: "Saving to project storage failed. Please try again." }, 502, cors);
     }
   }
-  await env.DB.prepare(`UPDATE projects SET title=?, description=?, instructions=?, notes=?,
+  const privateRaw = parsed.form.get("private");
+  const isPublic = privateRaw === null ? p.is_public : (["true","1"].includes(String(privateRaw).toLowerCase()) ? 0 : 1);
+  await env.DB.prepare(`UPDATE projects SET title=?, description=?, instructions=?, notes=?, is_public=?,
       storage_key=?, thumbnail_key=?, assets_json=?, size_bytes=?, updated_at=datetime('now') WHERE id=?`)
-    .bind(title, instructions, instructions, notes, storage_key, thumbnail_key, assets_json, size_bytes, id).run();
+    .bind(title, instructions, instructions, notes, isPublic, storage_key, thumbnail_key, assets_json, size_bytes, id).run();
   return json({ id, ok: true }, 200, cors);
 }
 async function visibleProject(request, env, id) {
   await ensureProjectColumns(env);
   const p = await env.DB.prepare("SELECT * FROM projects WHERE id=?").bind(Number(id)).first();
   if (!p) return null;
-  if (p.is_public === 1) return p;
+  if (p.is_public === 1 && !p.rejected) return p;
   const user = await currentUser(request, env);
-  return user && (user.id === p.user_id || user.is_admin) ? p : null;
+  return user && (user.id === p.user_id || user.is_admin) && (!user.access_project_id || user.access_project_id === p.id) ? p : null;
 }
 async function serveAsset(request, env, cors, projectId, rawName) {
   const name = safeAssetName(decodeURIComponent(rawName || ""));
@@ -882,7 +1031,7 @@ async function serveAsset(request, env, cors, projectId, rawName) {
   if (!res.ok) return json({ error: "Asset not found" }, 404, cors);
   return new Response(res.body, { status: 200, headers: {
     "Content-Type": res.headers.get("Content-Type") || "application/octet-stream",
-    "Cache-Control": "public, max-age=86400, immutable", ...cors } });
+    "Cache-Control": p.is_public === 1 ? "public, max-age=86400, immutable" : "private, no-store", ...cors } });
 }
 function v1Asset(request, env, url, cors, [id, name]) { return serveAsset(request, env, cors, id, name); }
 function v1BackupAsset(request, env, url, cors) {
@@ -940,11 +1089,12 @@ async function v1DeleteProject(request, env, url, cors) {
   return json({ ok: true }, 200, cors);
 }
 
-// ---------- Turnstile + social sign-in (GitHub / Google / Scratch Auth) ----------
+// ---------- Turnstile + social sign-in (GitHub / Google) ----------
 // Secrets (Worker secrets only, never git): TURNSTILE_SECRET,
 // GITHUB_CLIENT_ID/GITHUB_CLIENT_SECRET, GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET.
-// Scratch uses Scratch Auth (auth.itinerary.eu.org, unofficial community
-// service, not Scratch Foundation OAuth - Scratch has no official OAuth).
+// Scratch sign-in was removed 2026-12-11 (Ethan's decision). Existing
+// accounts keep working with password/GitHub/Google; old scratch
+// oauth_identities rows are left untouched but can no longer be used.
 
 async function verifyTurnstile(env, token, request) {
   if (!env.TURNSTILE_SECRET) return true; // not configured (local dev)
@@ -991,11 +1141,7 @@ const OAUTH_PROVIDERS = {
 };
 async function oauthStart(request, env, url) {
   const method = url.searchParams.get("method");
-  if (method === "scratch") {
-    const cb = `${url.origin}/api/v1/users/scratchcallback`;
-    const redirect = btoa(cb);
-    return Response.redirect(`https://auth.itinerary.eu.org/auth/?redirect=${encodeURIComponent(redirect)}&name=${encodeURIComponent("Blockaburra")}`, 302);
-  }
+  if (method === "scratch") return scratchGone();
   const p = OAUTH_PROVIDERS[method];
   if (!p) return htmlPage("Unknown sign-in method", "<p>That sign-in method is not supported.</p>", 400);
   if (!env[p.id] || !env[p.secret]) {
@@ -1064,16 +1210,11 @@ async function oauthCallback(request, env, url) {
   }
   if (!profile.id) return htmlPage("Sign-in failed", "<p>Could not read your profile.</p>", 400);
   const user = await findOrCreateOAuthUser(env, provider, profile.id, profile.username, profile.email);
+  if (await isBanned(env, user.id)) return htmlPage("Account suspended", "<p>This Blockaburra account is suspended.</p>", 403);
   return finishOAuth(env, user);
 }
-async function scratchCallback(request, env, url) {
-  const privateCode = url.searchParams.get("privateCode");
-  if (!privateCode) return htmlPage("Scratch sign-in failed", "<p>No code returned from Scratch Auth.</p>", 400);
-  const data = await (await fetch(`https://auth.itinerary.eu.org/api/auth/verifyToken?privateCode=${encodeURIComponent(privateCode)}`)).json().catch(() => null);
-  if (!data || data.valid !== true || !data.username)
-    return htmlPage("Scratch sign-in failed", "<p>Scratch Auth could not verify that account. Please try again.</p>", 400);
-  const user = await findOrCreateOAuthUser(env, "scratch", data.username.toLowerCase(), data.username, null);
-  return finishOAuth(env, user);
+function scratchGone() {
+  return htmlPage("Scratch sign-in removed", "<p>Scratch sign-in is no longer available on Blockaburra. Please sign in with your Blockaburra username and password, GitHub, or Google.</p>", 410);
 }
 async function getTokenFromOneTimeCode(request, env, url, cors) {
   await ensureAuthTables(env);
@@ -1329,9 +1470,11 @@ async function v1SetBadgesMultiple(request, env, url, cors) {
   return json({ ok: true }, 200, cors);
 }
 async function v1Ban(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { user, error } = await requireAdmin(request, env, cors); if (error) return error;
   const body = await readJson(request); const t = await targetUser(env, body && body.target);
   if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (t.id === user.id) return json({ error: "CannotBanSelf" }, 400, cors);
+  if (t.is_admin && !user.is_admin) return json({ error: "AdminRequired" }, 403, cors);
   const banned = body.toggle === false || body.banned === false ? 0 : 1;
   const until = Number(body.time || body.duration || 0);
   await env.DB.prepare("UPDATE users SET banned=?, ban_reason=?, unban_time=? WHERE id=?")
@@ -1345,7 +1488,7 @@ async function v1DeleteAccount(request, env, url, cors) {
   const body = await readJson(request); const t = await targetUser(env, body && body.target);
   if (!t) return json({ error: "UserNotFound" }, 404, cors);
   if (t.id === user.id) return json({ error: "CannotDeleteSelf" }, 400, cors);
-  await env.DB.prepare("DELETE FROM users WHERE id=?").bind(t.id).run();
+  await deleteUserCompletely(env, t);
   return json({ ok: true }, 200, cors);
 }
 function v1AdminEmpty(key) {
@@ -1371,24 +1514,52 @@ async function v1GetReports(request, env, url, cors) {
   const binds = [];
   if (type) { sql += " AND r.type=?"; binds.push(type); }
   if (target) { sql += " AND r.target_id=?"; binds.push(target); }
-  sql += " ORDER BY r.created_at DESC LIMIT 100";
+  sql += " ORDER BY r.created_at DESC LIMIT 200";
   const { results } = await env.DB.prepare(sql).bind(...binds).all();
-  const reports = results.map(r => ({ id: r.id, type: r.type, targetID: r.target_id, target: r.target_id,
-    author: r.reporter || "", reporter: { username: r.reporter || "" }, reason: r.reason, date: r.created_at }));
-  // Panel list view groups by target; returning the flat list is safe for empty/small queues.
-  return json({ reports }, 200, cors);
+  const flat = results.map(r => ({ id: r.id, type: r.type, targetID: r.target_id, target: r.target_id,
+    author: "", reporter: { username: r.reporter || "" }, reason: r.reason, report: r.reason, date: r.created_at }));
+  if (target) return json({ reports: flat }, 200, cors);
+  // Panel list view groups by target, with details fetched per target.
+  const groups = new Map();
+  for (const r of flat) {
+    const key = `${r.type}:${r.targetID}`;
+    if (!groups.has(key)) groups.set(key, { ...r, details: null });
+  }
+  // Fill project author names where possible.
+  for (const g of groups.values()) {
+    if (g.type === "project" && /^\d+$/.test(g.targetID)) {
+      const row = await env.DB.prepare("SELECT u.username AS author FROM projects p JOIN users u ON u.id=p.user_id WHERE p.id=?").bind(Number(g.targetID)).first();
+      if (row) g.author = row.author;
+    } else if (g.type === "user") g.author = g.targetID;
+  }
+  return json({ reports: [...groups.values()] }, 200, cors);
 }
 async function v1ResolveReport(request, env, url, cors) {
   const { error } = await requireAdmin(request, env, cors); if (error) return error;
   const body = await readJson(request); await ensureAccountColumns(env);
-  await env.DB.prepare("UPDATE reports SET resolved=1 WHERE id=?").bind(Number(body && (body.id ?? body.reportID))).run();
+  if (body && body.target) await env.DB.prepare("UPDATE reports SET resolved=1 WHERE type=? AND target_id=?").bind(cleanString(body.type,32)||"project", String(body.target)).run();
+  else await env.DB.prepare("UPDATE reports SET resolved=1 WHERE id=?").bind(Number(body && (body.id ?? body.reportID))).run();
   return json({ ok: true }, 200, cors);
 }
 async function v1SendReport(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const limited = await rateLimit(request, env, cors, "report", 20, 3600, String(user.id)); if (limited) return limited;
   const body = await readJson(request); await ensureAccountColumns(env);
+  const type = cleanString(body && body.type, 32) || "project";
+  const target = String((body && (body.target ?? body.targetID ?? body.id)) || "").slice(0, 64);
+  const reason = cleanString(body && (body.reason ?? body.report), 1000);
+  if (!["project", "user", "comment", "studio"].includes(type) || !target || !reason)
+    return json({ error: "InvalidReport" }, 400, cors);
+  if (type === "project") {
+    const p = await visibleProject(request, env, target);
+    if (!p) return json({ error: "ProjectNotFound" }, 404, cors);
+  } else if (type === "user") {
+    const t = await targetUser(env, target);
+    if (!t) return json({ error: "UserNotFound" }, 404, cors);
+    if (t.id === user.id) return json({ error: "CannotReportSelf" }, 400, cors);
+  }
   await env.DB.prepare("INSERT INTO reports (type,target_id,reporter_id,reason) VALUES (?,?,?,?)")
-    .bind(cleanString(body && body.type, 32) || "project", String((body && (body.target ?? body.targetID ?? body.id)) || ""), user.id, cleanString(body && body.reason, 1000)).run();
+    .bind(type, target, user.id, reason).run();
   return json({ ok: true }, 201, cors);
 }
 async function getSetting(env, key, fallback) {
@@ -1423,15 +1594,297 @@ function v1ToggleSetting(key) {
 }
 async function v1ProjectAdminAction(request, env, url, cors) {
   const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  await ensureProjectColumns(env);
+  const body = await readJson(request);
+  const id = Number(body && (body.projectID ?? body.projectId ?? body.id ?? body.project));
+  const p = await env.DB.prepare("SELECT * FROM projects WHERE id=?").bind(id).first();
+  if (!p) return json({ error: "ProjectNotFound" }, 404, cors);
+  const action = url.pathname.split("/").pop();
+  const value = body && (body.value ?? body.toggle ?? body.featured);
+  if (action === "manualfeature") {
+    if (value && !p.can_be_featured) return json({ error: "CannotBeFeatured" }, 400, cors);
+    await env.DB.prepare("UPDATE projects SET featured=? WHERE id=?").bind(value === false ? 0 : 1, id).run();
+  } else if (action === "setCanBeFeatured") {
+    await env.DB.prepare("UPDATE projects SET can_be_featured=?, featured=CASE WHEN ? THEN featured ELSE 0 END WHERE id=?")
+      .bind(value === false ? 0 : 1, value === false ? 0 : 1, id).run();
+  } else if (action === "softreject") {
+    await env.DB.prepare("UPDATE projects SET rejected=1, is_public=0, featured=0 WHERE id=?").bind(id).run();
+  } else if (action === "hardreject") {
+    await env.DB.prepare("UPDATE projects SET rejected=2, is_public=0, featured=0 WHERE id=?").bind(id).run();
+  } else if (action === "restore") {
+    await env.DB.prepare("UPDATE projects SET rejected=0, is_public=1 WHERE id=?").bind(id).run();
+  } else if (action === "deletethumb") {
+    if (p.thumbnail_key) await b2Delete(env, p.thumbnail_key);
+    await env.DB.prepare("UPDATE projects SET thumbnail_key=NULL WHERE id=?").bind(id).run();
+  }
+  // modmessage/modresponse/deletemodmessage/dispute: accepted, no stored
+  // message system yet (reports queue is the moderation channel).
   return json({ ok: true }, 200, cors);
 }
 async function v1Interaction(request, env, url, cors, [kind]) {
   const { user, error } = await requireUser(request, env, cors); if (error) return error;
   const body = await readJson(request);
   const pid = Number(body && (body.projectID ?? body.projectId ?? body.id));
+  if (!(await visibleProject(request, env, pid))) return json({ error: "ProjectNotFound" }, 404, cors);
   const table = /love/i.test(kind) ? "likes" : "favourites";
   const existing = await env.DB.prepare(`SELECT 1 AS x FROM ${table} WHERE project_id=? AND user_id=?`).bind(pid, user.id).first();
   if (existing) await env.DB.prepare(`DELETE FROM ${table} WHERE project_id=? AND user_id=?`).bind(pid, user.id).run();
   else await env.DB.prepare(`INSERT OR IGNORE INTO ${table} (project_id,user_id) VALUES (?,?)`).bind(pid, user.id).run();
   return json({ ok: true, active: !existing }, 200, cors);
+}
+
+// ---------- part 3: comments, download, studios, deletion, admin ----------
+async function v1ListComments(request, env, url, cors) {
+  const id = Number(url.searchParams.get("projectID") || url.searchParams.get("projectId") || url.searchParams.get("id"));
+  const project = await visibleProject(request, env, id);
+  if (!project) return json({ error: "ProjectNotFound" }, 404, cors);
+  const { results } = await env.DB.prepare(
+    `SELECT c.id, c.body, c.created_at, u.username AS author, c.user_id
+       FROM comments c JOIN users u ON u.id=c.user_id
+      WHERE c.project_id=? ORDER BY c.created_at ASC LIMIT 200`).bind(id).all();
+  return json({ comments: results }, 200, cors);
+}
+async function v1AddComment(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const limited = await rateLimit(request, env, cors, "comment", 30, 600, String(user.id)); if (limited) return limited;
+  const body = await readJson(request);
+  const id = Number(body && (body.projectID ?? body.projectId ?? body.id));
+  const project = await visibleProject(request, env, id);
+  if (!project) return json({ error: "ProjectNotFound" }, 404, cors);
+  await ensureAccountColumns(env);
+  const blocked = await env.DB.prepare("SELECT 1 AS x FROM blocks WHERE blocker_id=? AND blocked_id=?")
+    .bind(project.user_id, user.id).first();
+  if (blocked && project.user_id !== user.id) return json({ error: "Blocked" }, 403, cors);
+  const text = cleanString(body && (body.body ?? body.text ?? body.comment), 1000);
+  if (!text) return json({ error: "CommentCannotBeEmpty" }, 400, cors);
+  const result = await env.DB.prepare("INSERT INTO comments (project_id,user_id,body) VALUES (?,?,?)")
+    .bind(id, user.id, text).run();
+  return json({ comment: { id: result.meta.last_row_id, body: text, author: user.username, user_id: user.id } }, 201, cors);
+}
+async function v1DeleteComment(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const commentId = Number(body && (body.commentID ?? body.commentId ?? body.id));
+  const comment = await env.DB.prepare("SELECT * FROM comments WHERE id=?").bind(commentId).first();
+  if (!comment) return json({ error: "CommentNotFound" }, 404, cors);
+  if (comment.user_id !== user.id && !user.is_admin) return json({ error: "CommentNotFound" }, 404, cors);
+  await env.DB.prepare("DELETE FROM comments WHERE id=?").bind(commentId).run();
+  return json({ ok: true }, 200, cors);
+}
+async function projectWrapperPayload(env, p) {
+  const projRes = await b2Get(env, p.storage_key);
+  if (!projRes.ok) return null;
+  const projectBytes = [...new Uint8Array(await projRes.arrayBuffer())];
+  let names = []; try { names = JSON.parse(p.assets_json || "[]"); } catch {}
+  const assets = [];
+  for (const name of names) {
+    const r = await b2Get(env, `projects/${p.id}/assets/${name}`);
+    if (r.ok) assets.push({ id: name, buffer: { type: "Buffer", data: [...new Uint8Array(await r.arrayBuffer())] } });
+  }
+  return { project: { type: "Buffer", data: projectBytes }, assets };
+}
+async function v1DownloadProject(request, env, url, cors) {
+  const id = url.searchParams.get("projectID") || url.searchParams.get("projectId") || url.searchParams.get("id");
+  const p = await visibleProject(request, env, id);
+  if (!p || !p.storage_key) return json({ error: "ProjectNotFound" }, 404, cors);
+  if (!b2Configured(env)) return storageNotConfigured(cors);
+  const payload = await projectWrapperPayload(env, p);
+  if (!payload) return json({ error: "ProjectFileNotFound" }, 404, cors);
+  const safeTitle = String(p.title || "project").replace(/[^A-Za-z0-9 _-]/g, "").trim().slice(0, 60) || "project";
+  return json(payload, 200, { ...cors, "Content-Disposition": `attachment; filename="${safeTitle}.pmp.json"` });
+}
+async function v1DownloadHardReject(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  await ensureProjectColumns(env);
+  const id = Number(url.searchParams.get("project") || url.searchParams.get("projectID"));
+  const p = await env.DB.prepare("SELECT * FROM projects WHERE id=?").bind(id).first();
+  if (!p || !p.storage_key) return json({ error: "ProjectNotFound" }, 404, cors);
+  if (!b2Configured(env)) return storageNotConfigured(cors);
+  const payload = await projectWrapperPayload(env, p);
+  if (!payload) return json({ error: "ProjectFileNotFound" }, 404, cors);
+  return json(payload, 200, cors);
+}
+async function v1ProjectAccessToken(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const id = Number(body && (body.projectID ?? body.projectId ?? body.id));
+  const p = await env.DB.prepare("SELECT id, user_id FROM projects WHERE id=?").bind(id).first();
+  if (!p || (p.user_id !== user.id && !user.is_admin)) return json({ error: "ProjectNotFound" }, 404, cors);
+  await ensurePart3Tables(env);
+  const token = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+  await env.DB.prepare("INSERT INTO access_tokens (token_hash,user_id,project_id,expires_at) VALUES (?,?,?,?)")
+    .bind(await sha256Hex(token), user.id, id, new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString()).run();
+  return json({ token, expiresInSeconds: 7200 }, 200, cors);
+}
+async function deleteUserCompletely(env, target) {
+  await ensureProjectColumns(env); await ensureAccountColumns(env); await ensurePart3Tables(env); await ensureAuthTables(env);
+  const { results: projects } = await env.DB.prepare("SELECT * FROM projects WHERE user_id=?").bind(target.id).all();
+  for (const p of projects) await deleteProjectFiles(env, p);
+  if (target.avatar_key && b2Configured(env)) await b2Delete(env, target.avatar_key);
+  const stmts = [
+    ["DELETE FROM comments WHERE user_id=?", target.id],
+    ["DELETE FROM likes WHERE user_id=?", target.id],
+    ["DELETE FROM favourites WHERE user_id=?", target.id],
+    ["DELETE FROM follows WHERE follower_id=? OR following_id=?", target.id, target.id],
+    ["DELETE FROM blocks WHERE blocker_id=? OR blocked_id=?", target.id, target.id],
+    ["UPDATE reports SET reporter_id=NULL WHERE reporter_id=?", target.id],
+    ["DELETE FROM studio_projects WHERE added_by=?", target.id],
+    ["DELETE FROM studio_members WHERE user_id=?", target.id],
+    ["DELETE FROM studios WHERE owner_id=?", target.id],
+    ["DELETE FROM access_tokens WHERE user_id=?", target.id],
+    ["DELETE FROM oauth_codes WHERE user_id=?", target.id],
+    ["DELETE FROM oauth_identities WHERE user_id=?", target.id],
+    ["DELETE FROM sessions WHERE user_id=?", target.id],
+    ["DELETE FROM projects WHERE user_id=?", target.id],
+    ["DELETE FROM users WHERE id=?", target.id],
+  ];
+  for (const [sql, ...binds] of stmts) {
+    try { await env.DB.prepare(sql).bind(...binds).run(); } catch (e) { console.error(JSON.stringify({ level: "error", route: "deleteUser", message: String(e && e.message || e) })); }
+  }
+}
+async function v1DeleteOwnAccount(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  if (user.is_admin) return json({ error: "AdminCannotDeleteSelf", message: "Admin accounts cannot delete themselves here. Ask another admin, or remove admin first." }, 400, cors);
+  const body = await readJson(request);
+  const password = body && typeof body.password === "string" ? body.password : "";
+  const full = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(user.id).first();
+  if (!full) return json({ error: "UserNotFound" }, 404, cors);
+  const { hash } = await hashPassword(password, full.password_salt);
+  if (!password || !timingSafeEqual(hash, full.password_hash)) return json({ error: "WrongPassword" }, 401, cors);
+  await deleteUserCompletely(env, full);
+  return json({ ok: true }, 200, { ...cors, "Set-Cookie": sessionCookie("", 0) });
+}
+async function v1AdminErrors(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  await ensurePart3Tables(env);
+  const { results } = await env.DB.prepare("SELECT id, route, method, message, created_at FROM error_log ORDER BY id DESC LIMIT 50").all();
+  return json({ errors: results, note: "Also see Cloudflare dashboard > Workers > blockaburra-api > Logs for live tail." }, 200, cors);
+}
+async function v1AdminExport(request, env, url, cors) {
+  const { user, error } = await requireAdmin(request, env, cors); if (error) return error;
+  if (!user.is_admin) return json({ error: "AdminRequired" }, 403, cors);
+  await ensureProjectColumns(env); await ensureAccountColumns(env); await ensurePart3Tables(env);
+  const tables = {
+    users: "SELECT id, username, email, is_admin, created_at FROM users",
+    projects: "SELECT id, user_id, title, description, instructions, notes, remix_of, is_public, featured, rejected, size_bytes, created_at, updated_at FROM projects",
+    comments: "SELECT * FROM comments",
+    studios: "SELECT * FROM studios",
+    studio_members: "SELECT * FROM studio_members",
+    studio_projects: "SELECT * FROM studio_projects",
+    reports: "SELECT * FROM reports",
+  };
+  const out = { exportedAt: new Date().toISOString(), note: "Metadata backup only. Project files stay in B2; password hashes/sessions are never exported." };
+  for (const [name, sql] of Object.entries(tables)) {
+    try { out[name] = (await env.DB.prepare(sql).all()).results; } catch { out[name] = []; }
+  }
+  return json(out, 200, { ...cors, "Content-Disposition": 'attachment; filename="blockaburra-d1-export.json"' });
+}
+// Studios (minimal viable)
+function studioShape(r) {
+  return { id: r.id, title: r.title, name: r.title, description: r.description || "",
+    owner: { id: r.owner_id, username: r.owner_username || "" },
+    members: r.member_count || 0, projects: r.project_count || 0, createdAt: r.created_at };
+}
+async function fetchStudio(env, id) {
+  await ensurePart3Tables(env);
+  return env.DB.prepare(`SELECT s.*, u.username AS owner_username,
+    (SELECT COUNT(*) FROM studio_members m WHERE m.studio_id=s.id) AS member_count,
+    (SELECT COUNT(*) FROM studio_projects sp JOIN projects p ON p.id=sp.project_id WHERE sp.studio_id=s.id AND p.is_public=1 AND p.rejected=0) AS project_count
+    FROM studios s JOIN users u ON u.id=s.owner_id WHERE s.id=?`).bind(Number(id)).first();
+}
+async function v1StudioList(request, env, url, cors) {
+  await ensurePart3Tables(env);
+  const q = cleanString(url.searchParams.get("query"), 64);
+  const page = Math.max(parseInt(url.searchParams.get("page") || "0", 10) || 0, 0);
+  const { results } = await env.DB.prepare(`SELECT s.*, u.username AS owner_username,
+    (SELECT COUNT(*) FROM studio_members m WHERE m.studio_id=s.id) AS member_count,
+    (SELECT COUNT(*) FROM studio_projects sp JOIN projects p ON p.id=sp.project_id WHERE sp.studio_id=s.id AND p.is_public=1 AND p.rejected=0) AS project_count
+    FROM studios s JOIN users u ON u.id=s.owner_id
+    WHERE s.title LIKE ? ESCAPE '\\' ORDER BY s.created_at DESC LIMIT 20 OFFSET ?`)
+    .bind(`%${escapeLike(q)}%`, page * 20).all();
+  return json(results.map(studioShape), 200, cors);
+}
+async function v1StudioGet(request, env, url, cors) {
+  const id = Number(url.searchParams.get("id") || url.searchParams.get("studioID"));
+  const studio = await fetchStudio(env, id);
+  if (!studio) return json({ error: "StudioNotFound" }, 404, cors);
+  const { results: members } = await env.DB.prepare(
+    "SELECT u.id, u.username FROM studio_members m JOIN users u ON u.id=m.user_id WHERE m.studio_id=? ORDER BY u.username").bind(id).all();
+  await ensureProjectColumns(env);
+  const { results: projects } = await env.DB.prepare(`SELECT p.*, u.username AS author,
+    (SELECT COUNT(*) FROM likes l WHERE l.project_id=p.id) AS like_count
+    FROM studio_projects sp JOIN projects p ON p.id=sp.project_id JOIN users u ON u.id=p.user_id
+    WHERE sp.studio_id=? AND p.is_public=1 AND p.rejected=0 ORDER BY sp.project_id DESC LIMIT 50`).bind(id).all();
+  const me = await currentUser(request, env);
+  return json({ ...studioShape(studio), members, projects: projects.map(v1ProjectShape),
+    isMember: Boolean(me && members.some(m => m.id === me.id)), isOwner: Boolean(me && me.id === studio.owner_id) }, 200, cors);
+}
+async function v1StudioCreate(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const limited = await rateLimit(request, env, cors, "studio", 10, 3600, String(user.id)); if (limited) return limited;
+  const body = await readJson(request);
+  const title = cleanString(body && (body.title ?? body.name), 80);
+  if (!title) return json({ error: "TitleRequired" }, 400, cors);
+  await ensurePart3Tables(env);
+  const result = await env.DB.prepare("INSERT INTO studios (title,description,owner_id) VALUES (?,?,?)")
+    .bind(title, cleanString(body && body.description, 1000), user.id).run();
+  await env.DB.prepare("INSERT OR IGNORE INTO studio_members (studio_id,user_id) VALUES (?,?)")
+    .bind(result.meta.last_row_id, user.id).run();
+  return json({ id: result.meta.last_row_id, ok: true }, 201, cors);
+}
+async function v1StudioJoinLeave(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const id = Number(body && (body.id ?? body.studioID ?? body.studioId));
+  const studio = await fetchStudio(env, id);
+  if (!studio) return json({ error: "StudioNotFound" }, 404, cors);
+  if (url.pathname.endsWith("/join")) {
+    await env.DB.prepare("INSERT OR IGNORE INTO studio_members (studio_id,user_id) VALUES (?,?)").bind(id, user.id).run();
+  } else {
+    if (studio.owner_id === user.id) return json({ error: "OwnerCannotLeave" }, 400, cors);
+    await env.DB.prepare("DELETE FROM studio_members WHERE studio_id=? AND user_id=?").bind(id, user.id).run();
+  }
+  return json({ ok: true }, 200, cors);
+}
+async function v1StudioAddProject(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const studioId = Number(body && (body.studioID ?? body.studioId ?? body.id));
+  const projectId = Number(body && (body.projectID ?? body.projectId));
+  const studio = await fetchStudio(env, studioId);
+  if (!studio) return json({ error: "StudioNotFound" }, 404, cors);
+  const member = await env.DB.prepare("SELECT 1 AS x FROM studio_members WHERE studio_id=? AND user_id=?").bind(studioId, user.id).first();
+  if (!member && studio.owner_id !== user.id && !user.is_admin) return json({ error: "JoinStudioFirst" }, 403, cors);
+  const p = await env.DB.prepare("SELECT * FROM projects WHERE id=?").bind(projectId).first();
+  if (!p || p.is_public !== 1 || p.rejected) return json({ error: "ProjectNotFound" }, 404, cors);
+  if (p.user_id !== user.id && studio.owner_id !== user.id && !user.is_admin)
+    return json({ error: "OnlyYourOwnProjects" }, 403, cors);
+  await env.DB.prepare("INSERT OR IGNORE INTO studio_projects (studio_id,project_id,added_by) VALUES (?,?,?)")
+    .bind(studioId, projectId, user.id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1StudioRemoveProject(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const studioId = Number(body && (body.studioID ?? body.studioId ?? body.id));
+  const projectId = Number(body && (body.projectID ?? body.projectId));
+  const studio = await fetchStudio(env, studioId);
+  if (!studio) return json({ error: "StudioNotFound" }, 404, cors);
+  const row = await env.DB.prepare("SELECT * FROM studio_projects WHERE studio_id=? AND project_id=?").bind(studioId, projectId).first();
+  if (!row) return json({ error: "ProjectNotFound" }, 404, cors);
+  if (row.added_by !== user.id && studio.owner_id !== user.id && !user.is_admin) return json({ error: "NotAllowed" }, 403, cors);
+  await env.DB.prepare("DELETE FROM studio_projects WHERE studio_id=? AND project_id=?").bind(studioId, projectId).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1StudioDelete(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const id = Number(body && (body.id ?? body.studioID ?? body.studioId));
+  const studio = await fetchStudio(env, id);
+  if (!studio) return json({ error: "StudioNotFound" }, 404, cors);
+  if (studio.owner_id !== user.id && !user.is_admin) return json({ error: "NotAllowed" }, 403, cors);
+  await env.DB.prepare("DELETE FROM studio_projects WHERE studio_id=?").bind(id).run();
+  await env.DB.prepare("DELETE FROM studio_members WHERE studio_id=?").bind(id).run();
+  await env.DB.prepare("DELETE FROM studios WHERE id=?").bind(id).run();
+  return json({ ok: true }, 200, cors);
 }

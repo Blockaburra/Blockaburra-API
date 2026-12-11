@@ -123,3 +123,45 @@ repositories.
 Blockaburra is not affiliated with or endorsed by PenguinMod, Scratch,
 TurboWarp, the Scratch Team, or the Scratch Foundation. Scratch is a product
 of the Scratch Foundation (https://scratch.mit.edu).
+
+## Part 3 notes (2026-12-11)
+
+- Scratch sign-in removed: `method=scratch` and `scratchcallback` return
+  `410 Gone`. Existing accounts keep working with password/GitHub/Google.
+- Rate limiting is Worker/D1 based (hashed IP keys, no raw IPs stored):
+  sign-up 10/hour/IP, login 30/15min/IP, upload 30/hour/user,
+  comments 30/10min/user, reports 20/hour/user, studios 10/hour/user.
+  Turnstile still guards sign-up/login. Upload cap stays 5 MB.
+- Error monitoring: unhandled errors are logged as structured JSON to
+  Cloudflare Workers Logs and the last 200 are kept in D1 `error_log`,
+  visible to admins at `GET /api/v1/admin/errors` and in the admin panel.
+  Live tail: Cloudflare dashboard → Workers → blockaburra-api → Logs.
+- Private projects: only owner/admin can read metadata, file, assets,
+  thumbnail or comments; public listing/search/frontpage/remixes/studios
+  exclude them. The editor loads a private project with a short-lived
+  (2 hour), project-scoped access token from
+  `POST /api/v1/projects/accesstoken` passed as `?bauth=`.
+- Comments: `GET/POST /api/v1/projects/comments`,
+  `POST /api/v1/projects/deletecomment` (own or admin).
+- Studios: `GET /api/v1/studios/list|search|get`,
+  `POST /api/v1/studios/create|join|leave|addproject|removeproject|delete`.
+- Account deletion: `POST /api/v1/users/deleteownaccount`
+  (password-confirmed; admin accounts cannot delete themselves there).
+  Deletes projects/files in B2, avatar, comments, sessions and OAuth links.
+- Moderation: report project/user/comment/studio, admin queue in the
+  panel, feature/unfeature, soft/hard reject + restore, ban (enforced at
+  login and on authenticated requests), hard delete project/account.
+
+### Backups
+
+- D1 metadata export (admin only, no password hashes/sessions):
+  `GET /api/v1/admin/export` downloads `blockaburra-d1-export.json`.
+  For a full D1 backup use Cloudflare dashboard → D1 → blockaburra →
+  Time Travel / export, or `wrangler d1 export blockaburra --remote`.
+- B2: project files live in the private bucket under `projects/<id>/`
+  and avatars under `avatars/`. In the Backblaze console, set a lifecycle
+  rule to keep prior versions for e.g. 30 days so accidental deletes are
+  recoverable, and do not make the bucket public — the Worker proxies
+  every read after checking D1. A scheduled D1→B2 export was not added:
+  it would need a cron trigger plus the same B2 secrets in a second
+  schedule; the admin export above covers manual backups for now.
