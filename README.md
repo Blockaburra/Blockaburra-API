@@ -165,3 +165,49 @@ of the Scratch Foundation (https://scratch.mit.edu).
   every read after checking D1. A scheduled D1→B2 export was not added:
   it would need a cron trigger plus the same B2 secrets in a second
   schedule; the admin export above covers manual backups for now.
+
+## Permissions & control panel (batch 2, 2026-12-11)
+
+Granular, server-side permissions. Roles give defaults — **admin**: every
+permission; **mod**: view/edit/ban users, badges, feature/delete projects,
+delete comments, announcements & news, communities, view/act on reports,
+error log and audit log; **user**: none. Per-user grant/revoke overrides are
+stored in `user_permissions` and applied on top of the role defaults on every
+request. The owner account (`users.id = 1`) always has every permission and
+cannot be demoted, banned, deleted or stripped of permissions from the panel;
+nobody can change their own role/permissions, ban/delete themselves, remove
+the last admin, or remove the last `manage_permissions` holder. Non-admins
+can never act on admin accounts, grant admin, or grant sensitive permissions
+(`manage_permissions`, `change_roles`, `delete_users`, `site_settings`,
+`export_data`, `reset_passwords`), and nobody can grant a permission they do
+not hold themselves.
+
+Permission ids: `view_users`, `edit_users`, `ban_users`, `delete_users`,
+`reset_passwords`, `change_roles`, `manage_permissions`, `manage_badges`,
+`feature_projects`, `delete_projects`, `delete_comments`, `manage_content`,
+`manage_communities`, `view_reports`, `act_reports`, `view_error_log`,
+`view_audit_log`, `site_settings`, `export_data`.
+
+Panel endpoints (all permission-checked; 401 signed out, 403
+`PermissionRequired` without the permission):
+
+- `GET /api/v1/admin/me/permissions` — my effective permissions + catalogue
+- `GET /api/v1/admin/users?search=&role=&banned=&page=` / `users/get?target=`
+- `POST /api/v1/admin/users/update` — username/bio/email/avatar reset
+- `POST /api/v1/admin/users/reset-password` — temporary password (returned
+  once), sessions revoked, change forced on next login
+  (`must_change_password`; other endpoints return `PasswordChangeRequired`)
+- `GET|POST /api/v1/admin/users/permissions` — per-user overrides
+  (`true` grant, `false` revoke, `null` back to role default)
+- `GET /api/v1/admin/projects`, `POST .../projects/delete`
+- `GET /api/v1/admin/comments`, `POST .../comments/delete`
+- `GET /api/v1/admin/communities`, `POST .../communities/delete`,
+  `GET .../communities/messages`, `POST .../communities/messages/delete`
+- `GET /api/v1/admin/reports?resolved=&type=&page=`
+- `GET|POST /api/v1/admin/settings` — uploading/viewing/account-creation
+  toggles (enforced server-side; `site_settings` holders bypass uploading)
+- `GET /api/v1/admin/audit` — admin action audit log (last 1000 actions)
+
+Legacy panel endpoints (ban, badges, assign position, reports, content,
+project feature/reject, profanity, toggles, error log, export) now check the
+matching specific permission instead of a blanket admin/mod flag.

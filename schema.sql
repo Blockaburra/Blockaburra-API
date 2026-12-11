@@ -149,3 +149,29 @@ CREATE TABLE IF NOT EXISTS community_invites (code TEXT PRIMARY KEY, community_i
 CREATE INDEX IF NOT EXISTS idx_comm_msg_channel ON community_messages(channel_id, id);
 CREATE INDEX IF NOT EXISTS idx_comm_members_user ON community_members(user_id);
 CREATE INDEX IF NOT EXISTS idx_communities_public ON communities(is_public, created_at DESC);
+
+-- Batch 2 additions (2026-12-11): granular permissions + audit log.
+-- Worker also creates these idempotently (ensureAccountColumns).
+-- Roles give defaults (admin = all permissions, mod = moderation subset,
+-- user = none); rows here are per-user grant (1) / revoke (0) overrides.
+-- The owner account (users.id = 1) always has every permission.
+CREATE TABLE IF NOT EXISTS user_permissions (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  permission TEXT NOT NULL,
+  granted INTEGER NOT NULL,
+  updated_by INTEGER,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (user_id, permission)
+);
+CREATE TABLE IF NOT EXISTS admin_audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor_id INTEGER,
+  actor_name TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL,
+  target_type TEXT NOT NULL DEFAULT '',
+  target_id TEXT NOT NULL DEFAULT '',
+  details TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+-- users column added at runtime if missing: must_change_password
+-- (set when an admin resets a password to a temporary one).

@@ -123,11 +123,11 @@ function matchRoute(method, path) {
     ["POST", /^\/api\/v1\/users\/setbadgesmultiple$/, "setbadgesmulti", v1SetBadgesMultiple],
     ["POST", /^\/api\/v1\/users\/ban$/, "ban", v1Ban],
     ["POST", /^\/api\/v1\/users\/deleteaccount$/, "deleteacct", v1DeleteAccount],
-    ["GET", /^\/api\/v1\/users\/getdisputes$/, "disputes", v1AdminEmpty("disputes")],
+    ["GET", /^\/api\/v1\/users\/getdisputes$/, "disputes", v1AdminEmpty("disputes", "view_reports")],
     ["GET", /^\/api\/v1\/users\/getAllIPs$/, "allips", v1AdminEmptyList],
     ["GET", /^\/api\/v1\/users\/getAllAccountsWithIP$/, "allaccts", v1AdminEmptyList],
     ["GET", /^\/api\/v1\/users\/getAlts$/, "alts", v1AdminEmptyList],
-    ["POST", /^\/api\/v1\/users\/(?:banip|banuserip|putonwatchlist)$/, "adminnoop", v1AdminOk],
+    ["POST", /^\/api\/v1\/users\/(?:banip|banuserip|putonwatchlist)$/, "adminnoop", v1AdminOk("ban_users")],
     ["GET", /^\/api\/v1\/reports\/getReports$/, "reports", v1GetReports],
     ["GET", /^\/api\/v1\/reports\/getReportsByTarget$/, "reportsby", v1GetReports],
     ["POST", /^\/api\/v1\/reports\/resolveReport$/, "resolve", v1ResolveReport],
@@ -135,7 +135,7 @@ function matchRoute(method, path) {
     ["GET", /^\/api\/v1\/misc\/getProfanityList$/, "profanity", v1GetSettingList],
     ["POST", /^\/api\/v1\/misc\/setProfanityList$/, "setprofanity", v1SetProfanity],
     ["GET", /^\/api\/v1\/misc\/getLastPolicyUpdate$/, "policy", v1GetPolicy],
-    ["POST", /^\/api\/v1\/misc\/setLastPolicyUpdate$/, "setpolicy", v1AdminOk],
+    ["POST", /^\/api\/v1\/misc\/setLastPolicyUpdate$/, "setpolicy", v1AdminOk("site_settings")],
     ["POST", /^\/api\/v1\/misc\/mark(?:Guidelines|PrivacyPolicy|TOS)AsRead$/, "markpolicy", v1OkAuthed],
     ["POST", /^\/api\/v1\/projects\/toggleuploading$/, "toggleup", v1ToggleSetting("uploading")],
     ["POST", /^\/api\/v1\/projects\/toggleviewing$/, "toggleview", v1ToggleSetting("viewing")],
@@ -151,6 +151,26 @@ function matchRoute(method, path) {
     ["POST", /^\/api\/v1\/projects\/accesstoken$/, "accesstoken", v1ProjectAccessToken],
     ["POST", /^\/api\/v1\/users\/deleteownaccount$/, "deleteown", v1DeleteOwnAccount],
     ["GET", /^\/api\/v1\/admin\/errors$/, "adminerrors", v1AdminErrors],
+    // Batch 2: granular permissions + expanded control panel
+    ["GET", /^\/api\/v1\/admin\/me\/permissions$/, "myperms", v1MyPermissions],
+    ["GET", /^\/api\/v1\/admin\/users$/, "adminusers", v1AdminUsers],
+    ["GET", /^\/api\/v1\/admin\/users\/get$/, "adminuserget", v1AdminUserGet],
+    ["POST", /^\/api\/v1\/admin\/users\/update$/, "adminuserupdate", v1AdminUserUpdate],
+    ["POST", /^\/api\/v1\/admin\/users\/reset-password$/, "adminresetpw", v1AdminResetPassword],
+    ["GET", /^\/api\/v1\/admin\/users\/permissions$/, "adminpermsget", v1AdminPermissionsGet],
+    ["POST", /^\/api\/v1\/admin\/users\/permissions$/, "adminpermsset", v1AdminPermissionsSet],
+    ["GET", /^\/api\/v1\/admin\/projects$/, "adminprojects", v1AdminProjects],
+    ["POST", /^\/api\/v1\/admin\/projects\/delete$/, "adminprojdel", v1AdminProjectDelete],
+    ["GET", /^\/api\/v1\/admin\/comments$/, "admincomments", v1AdminComments],
+    ["POST", /^\/api\/v1\/admin\/comments\/delete$/, "admincommentdel", v1AdminCommentDelete],
+    ["GET", /^\/api\/v1\/admin\/communities$/, "admincomms", v1AdminCommunities],
+    ["POST", /^\/api\/v1\/admin\/communities\/delete$/, "admincommdel", v1AdminCommunityDelete],
+    ["GET", /^\/api\/v1\/admin\/communities\/messages$/, "admincommmsgs", v1AdminCommunityMessages],
+    ["POST", /^\/api\/v1\/admin\/communities\/messages\/delete$/, "admincommmsgdel", v1AdminCommunityMessageDelete],
+    ["GET", /^\/api\/v1\/admin\/reports$/, "adminreports", v1AdminReports],
+    ["GET", /^\/api\/v1\/admin\/settings$/, "adminsettings", v1AdminSettingsGet],
+    ["POST", /^\/api\/v1\/admin\/settings$/, "adminsettingsset", v1AdminSettingsSet],
+    ["GET", /^\/api\/v1\/admin\/audit$/, "adminaudit", v1AdminAudit],
     // Batch 3: Blockaburra site content (broadcasts/news/changes/what's new)
     ["GET", /^\/commits$/, "commits", v1Commits],
     ["GET", /^\/updates$/, "updates", v1Updates],
@@ -344,6 +364,15 @@ async function requireUser(request, env, cors) {
   if (!user) return { error: json({ error: "Login required" }, 401, cors) };
   if (user.access_project_id) return { error: json({ error: "Login required" }, 401, cors) };
   if (await isBanned(env, user.id)) return { error: json({ error: "AccountSuspended" }, 403, cors) };
+  // Admin-set temporary passwords must be changed before anything else.
+  try {
+    await ensureAccountColumns(env);
+    const row = await env.DB.prepare("SELECT must_change_password FROM users WHERE id=?").bind(user.id).first();
+    const path = new URL(request.url).pathname;
+    const allowedWhileForced = /\/(changePassword|logout|userfromcode)$/.test(path) || path === "/api/auth/me";
+    if (row && row.must_change_password && !allowedWhileForced)
+      return { error: json({ error: "PasswordChangeRequired", message: "An admin set a temporary password for you. Please change your password to continue." }, 403, cors) };
+  } catch {}
   return { user };
 }
 
@@ -401,6 +430,8 @@ function health(request, env, url, cors) {
 }
 
 async function register(request, env, url, cors) {
+  if (!(await settingOn(env, "accountCreation")))
+    return json({ error: "AccountCreationDisabled", message: "New accounts are paused right now. Please try again later." }, 403, cors);
   const limited = await rateLimit(request, env, cors, "signup", 10, 3600); if (limited) return limited;
   const body = await readJson(request);
   if (!body) return json({ error: "Invalid JSON" }, 400, cors);
@@ -453,7 +484,7 @@ async function login(request, env, url, cors) {
   if (await isBanned(env, user.id)) return json({ error: "AccountSuspended" }, 403, cors);
 
   const token = await createSession(env, user.id);
-  return json({ user: publicUser(user) }, 200, { ...cors, "Set-Cookie": sessionCookie(token) });
+  return json({ user: publicUser(user), mustChangePassword: Boolean(user.must_change_password) }, 200, { ...cors, "Set-Cookie": sessionCookie(token) });
 }
 
 async function logout(request, env, url, cors) {
@@ -509,6 +540,8 @@ function validateProjectFields(body, partial = false) {
 async function createProject(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors);
   if (error) return error;
+  if (!(await settingOn(env, "uploading")) && !(await hasPermission(env, user, "site_settings")))
+    return json({ error: "UploadingDisabled", message: "Project uploading is paused right now. Please try again later." }, 403, cors);
   const body = await readJson(request);
   if (!body) return json({ error: "Invalid JSON" }, 400, cors);
   const { fields, error: validationError } = validateProjectFields(body);
@@ -618,7 +651,7 @@ async function deleteComment(request, env, url, cors, [id, commentId]) {
   if (error) return error;
   const comment = await env.DB.prepare("SELECT * FROM comments WHERE id=? AND project_id=?").bind(Number(commentId), Number(id)).first();
   if (!comment) return json({ error: "Comment not found" }, 404, cors);
-  if (comment.user_id !== user.id && !user.is_admin) return json({ error: "Comment not found" }, 404, cors);
+  if (comment.user_id !== user.id && !(await hasPermission(env, user, "delete_comments"))) return json({ error: "Comment not found" }, 404, cors);
   await env.DB.prepare("DELETE FROM comments WHERE id=?").bind(comment.id).run();
   return json({ ok: true }, 200, cors);
 }
@@ -743,6 +776,8 @@ async function v1Stats(request, env, url, cors) {
   return json({ users: u.n, projects: p.n, totalUsers: u.n, totalProjects: p.n, uploading: true, viewing: true }, 200, cors);
 }
 async function v1CreateAccount(request, env, url, cors) {
+  if (!(await settingOn(env, "accountCreation")))
+    return json({ error: "AccountCreationDisabled", message: "New accounts are paused right now. Please try again later." }, 403, cors);
   const limited = await rateLimit(request, env, cors, "signup", 10, 3600); if (limited) return limited;
   const body = await readJson(request);
   if (!body) return json({ error: "InvalidJSON" }, 400, cors);
@@ -773,7 +808,7 @@ async function v1PasswordLogin(request, env, url, cors) {
   if (!timingSafeEqual(hash, user.password_hash)) return json({ error: "InvalidLogin" }, 401, cors);
   if (await isBanned(env, user.id)) return json({ error: "AccountSuspended" }, 403, cors);
   const token = await createSession(env, user.id);
-  return json({ token, username: user.username }, 200, cors);
+  return json({ token, username: user.username, mustChangePassword: Boolean(user.must_change_password) }, 200, cors);
 }
 async function v1UserFromCode(request, env, url, cors) {
   const user = await currentUser(request, env);
@@ -783,8 +818,12 @@ async function v1UserFromCode(request, env, url, cors) {
   await ensureAuthTables(env);
   const { results } = await env.DB.prepare("SELECT provider FROM oauth_identities WHERE user_id=?").bind(user.id).all();
   const loginMethods = ["password", ...results.map(r => r.provider).filter(p => p !== "scratch")];
+  const permissions = await effectivePermissions(env, full);
   return json({ username: full.username, id: full.id, admin: Boolean(full.is_admin), approver: Boolean(full.is_admin || full.is_mod),
-    rank: full.is_admin ? 2 : 1, standing: full.banned ? 4 : 1, email: full.email,
+    isAdmin: Boolean(full.is_admin), isMod: Boolean(full.is_mod), role: roleOf(full),
+    permissions, panelAccess: permissions.length > 0,
+    mustChangePassword: Boolean(full.must_change_password),
+    rank: full.is_admin ? 2 : full.is_mod ? 1 : 1, standing: full.banned ? 4 : 1, email: full.email,
     loginMethods, privateProfile: Boolean(full.private_profile), canFollowingSeeProfile: Boolean(full.can_following_see),
     bio: full.bio || "", badges: parseBadges(full), birthdayEntered: true, countryEntered: true, isEmailVerified: true }, 200, cors);
 }
@@ -809,7 +848,8 @@ async function v1Profile(request, env, url, cors) {
     followers, following: followingCount, isFollowing: following,
     private: Boolean(user.private_profile), privateProfile: Boolean(user.private_profile),
     canFollowingSeeProfile: Boolean(user.can_following_see),
-    admin: Boolean(user.is_admin), approver: Boolean(user.is_admin || user.is_mod), rank: user.is_admin ? 2 : 1,
+    admin: Boolean(user.is_admin), approver: Boolean(user.is_admin || user.is_mod),
+    isAdmin: Boolean(user.is_admin), isMod: Boolean(user.is_mod), role: roleOf(user), rank: user.is_admin ? 2 : 1,
     donator: parseBadges(user).includes("donator"),
     myFeaturedProject: user.featured_project || "", featuredProjectTitle: user.featured_title || "",
     isIPBanned: false, permBanned: Boolean(user.banned), unbanTime: user.unban_time || 0, banReason: user.ban_reason || "",
@@ -1010,6 +1050,8 @@ async function deleteProjectFiles(env, p) {
 async function v1UploadProject(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors);
   if (error) return error;
+  if (!(await settingOn(env, "uploading")) && !(await hasPermission(env, user, "site_settings")))
+    return json({ error: "UploadingDisabled", message: "Project uploading is paused right now. Please try again later." }, 403, cors);
   const limited = await rateLimit(request, env, cors, "upload", 30, 3600, String(user.id)); if (limited) return limited;
   if (!b2Configured(env)) return storageNotConfigured(cors);
   await ensureProjectColumns(env);
@@ -1091,8 +1133,11 @@ async function visibleProject(request, env, id) {
   await ensureProjectColumns(env);
   const p = await env.DB.prepare("SELECT * FROM projects WHERE id=?").bind(Number(id)).first();
   if (!p) return null;
+  const viewer = await currentUser(request, env);
+  if (!(await settingOn(env, "viewing")) && !(viewer && (viewer.id === p.user_id || await hasPermission(env, viewer, "view_reports"))))
+    return null;
   if (p.is_public === 1 && !p.rejected) return p;
-  const user = await currentUser(request, env);
+  const user = viewer;
   return user && (user.id === p.user_id || user.is_admin) && (!user.access_project_id || user.access_project_id === p.id) ? p : null;
 }
 async function serveAsset(request, env, cors, projectId, rawName) {
@@ -1157,9 +1202,13 @@ async function v1DeleteProject(request, env, url, cors) {
   const body = await readJson(request);
   const id = Number(body && (body.projectID ?? body.projectId ?? body.id));
   const p = await env.DB.prepare("SELECT * FROM projects WHERE id=?").bind(id).first();
-  if (!p || (p.user_id !== user.id && !user.is_admin)) return json({ error: "Project not found" }, 404, cors);
+  if (!p || (p.user_id !== user.id && !(await hasPermission(env, user, "delete_projects")))) return json({ error: "Project not found" }, 404, cors);
   await deleteProjectFiles(env, p);
+  await env.DB.prepare("DELETE FROM comments WHERE project_id=?").bind(id).run();
+  await env.DB.prepare("DELETE FROM likes WHERE project_id=?").bind(id).run();
+  await env.DB.prepare("DELETE FROM favourites WHERE project_id=?").bind(id).run();
   await env.DB.prepare("DELETE FROM projects WHERE id=?").bind(id).run();
+  if (p.user_id !== user.id) await audit(env, user, "delete_project", "project", id, p.title || "");
   return json({ ok: true }, 200, cors);
 }
 
@@ -1313,6 +1362,7 @@ async function ensureAccountColumns(env) {
     featured_project: "INTEGER", featured_title: "TEXT NOT NULL DEFAULT ''",
     badges_json: "TEXT NOT NULL DEFAULT '[]'", is_mod: "INTEGER NOT NULL DEFAULT 0",
     banned: "INTEGER NOT NULL DEFAULT 0", ban_reason: "TEXT NOT NULL DEFAULT ''", unban_time: "INTEGER NOT NULL DEFAULT 0",
+    must_change_password: "INTEGER NOT NULL DEFAULT 0",
   };
   for (const [col, def] of Object.entries(wanted))
     if (!have.has(col)) await env.DB.prepare(`ALTER TABLE users ADD COLUMN ${col} ${def}`).run();
@@ -1320,16 +1370,123 @@ async function ensureAccountColumns(env) {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS blocks (blocker_id INTEGER NOT NULL, blocked_id INTEGER NOT NULL, PRIMARY KEY(blocker_id,blocked_id))").run();
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, target_id TEXT NOT NULL, reporter_id INTEGER, reason TEXT NOT NULL DEFAULT '', resolved INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')))").run();
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS site_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS user_permissions (user_id INTEGER NOT NULL, permission TEXT NOT NULL, granted INTEGER NOT NULL, updated_by INTEGER, updated_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY(user_id, permission))").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS admin_audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id INTEGER, actor_name TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, target_type TEXT NOT NULL DEFAULT '', target_id TEXT NOT NULL DEFAULT '', details TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')))").run();
   accountColumnsReady = true;
 }
 function parseBadges(user) { try { const b = JSON.parse(user.badges_json || "[]"); return Array.isArray(b) ? b.filter(x => typeof x === "string") : []; } catch { return []; } }
-async function requireAdmin(request, env, cors) {
+// ---------- granular permissions (batch 2) ----------
+// Roles give defaults (admin = everything, mod = a moderation subset,
+// user = nothing); per-user grant/revoke overrides live in user_permissions
+// and are applied on top server-side on every check. The site owner account
+// (the first account, id 1) always has every permission and cannot be
+// demoted, banned, deleted or have permissions revoked, so the site can
+// never be locked out of its own panel.
+const OWNER_USER_ID = 1;
+const PERMISSION_CATALOGUE = [
+  { id: "view_users", label: "View users", description: "Search and view user accounts in the panel." },
+  { id: "edit_users", label: "Edit users", description: "Edit username, bio, email and reset avatars. Cannot edit admins unless you are an admin." },
+  { id: "ban_users", label: "Ban / suspend users", description: "Ban, suspend (with duration) and unban users. Cannot ban admins unless you are an admin." },
+  { id: "delete_users", label: "Delete users", description: "Permanently delete user accounts and their content." },
+  { id: "reset_passwords", label: "Reset passwords", description: "Set a temporary password for a user and force a change on next login." },
+  { id: "change_roles", label: "Change roles", description: "Make users mods or admins (only admins can grant admin)." },
+  { id: "manage_permissions", label: "Manage permissions", description: "Grant or revoke individual permissions for any user." },
+  { id: "manage_badges", label: "Manage badges", description: "Award and remove profile badges." },
+  { id: "feature_projects", label: "Feature projects", description: "Feature/unfeature projects and set whether they can be featured." },
+  { id: "delete_projects", label: "Delete / reject projects", description: "Reject, restore, delete projects and remove thumbnails." },
+  { id: "delete_comments", label: "Delete comments", description: "Delete other users' project comments." },
+  { id: "manage_content", label: "Manage announcements & news", description: "Broadcasts, Blockaburra News, Recent changes and What's New." },
+  { id: "manage_communities", label: "Manage communities", description: "Moderate any community: delete communities and messages, bypass membership for moderation." },
+  { id: "view_reports", label: "View reports", description: "See the reports queue." },
+  { id: "act_reports", label: "Act on reports", description: "Resolve/close reports." },
+  { id: "view_error_log", label: "View error log", description: "See recent API errors in the panel." },
+  { id: "view_audit_log", label: "View audit log", description: "See who did what in the panel." },
+  { id: "site_settings", label: "Site settings", description: "Uploading/viewing/sign-up toggles and the profanity list." },
+  { id: "export_data", label: "Export site data", description: "Download the metadata backup export (includes emails)." },
+];
+const ALL_PERMISSIONS = PERMISSION_CATALOGUE.map(p => p.id);
+const MOD_PERMISSIONS = ["view_users", "edit_users", "ban_users", "manage_badges",
+  "feature_projects", "delete_projects", "delete_comments", "manage_content",
+  "manage_communities", "view_reports", "act_reports", "view_error_log", "view_audit_log"];
+function roleOf(user) { return user.is_admin ? "admin" : user.is_mod ? "mod" : "user"; }
+function roleDefaults(user) {
+  if (user.id === OWNER_USER_ID || user.is_admin) return [...ALL_PERMISSIONS];
+  if (user.is_mod) return [...MOD_PERMISSIONS];
+  return [];
+}
+async function effectivePermissions(env, user) {
+  await ensureAccountColumns(env);
+  if (user.id === OWNER_USER_ID) return [...ALL_PERMISSIONS];
+  const set = new Set(roleDefaults(user));
+  const { results } = await env.DB.prepare("SELECT permission, granted FROM user_permissions WHERE user_id=?").bind(user.id).all();
+  for (const r of results) {
+    if (!ALL_PERMISSIONS.includes(r.permission)) continue;
+    if (r.granted) set.add(r.permission); else set.delete(r.permission);
+  }
+  return ALL_PERMISSIONS.filter(p => set.has(p));
+}
+async function hasPermission(env, user, permission) {
+  if (!user) return false;
+  if (user.id === OWNER_USER_ID) return true;
+  return (await effectivePermissions(env, user)).includes(permission);
+}
+async function audit(env, actor, action, targetType = "", targetId = "", details = "") {
+  try {
+    await ensureAccountColumns(env);
+    await env.DB.prepare("INSERT INTO admin_audit_log (actor_id, actor_name, action, target_type, target_id, details) VALUES (?,?,?,?,?,?)")
+      .bind(actor ? actor.id : null, actor ? actor.username : "", String(action).slice(0, 80),
+        String(targetType).slice(0, 40), String(targetId).slice(0, 80), String(details).slice(0, 500)).run();
+    await env.DB.prepare("DELETE FROM admin_audit_log WHERE id NOT IN (SELECT id FROM admin_audit_log ORDER BY id DESC LIMIT 1000)").run();
+  } catch (e) { console.error(JSON.stringify({ level: "error", route: "audit", message: String(e && e.message || e) })); }
+}
+// Returns {user: fullRow + .permissions[]} or {error}. 401 when signed out,
+// 403 PermissionRequired:<perm> when signed in without the permission.
+async function requirePermission(request, env, cors, permission) {
   const { user, error } = await requireUser(request, env, cors);
   if (error) return { error };
   await ensureAccountColumns(env);
   const full = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(user.id).first();
-  if (!full.is_admin && !full.is_mod) return { error: json({ error: "AdminRequired" }, 403, cors) };
+  if (!full) return { error: json({ error: "Login required" }, 401, cors) };
+  full.permissions = await effectivePermissions(env, full);
+  if (permission && !full.permissions.includes(permission))
+    return { error: json({ error: "PermissionRequired", permission, message: `You need the "${permission}" permission to do that.` }, 403, cors) };
   return { user: full };
+}
+async function requireAnyPermission(request, env, cors, permissions) {
+  const { user, error } = await requirePermission(request, env, cors, null);
+  if (error) return { error };
+  if (!permissions.some(p => user.permissions.includes(p)))
+    return { error: json({ error: "PermissionRequired", permission: permissions[0], message: "You do not have permission to do that." }, 403, cors) };
+  return { user };
+}
+// Legacy name: any panel permission at all (used only where a specific
+// permission is checked separately right after).
+async function requireAdmin(request, env, cors) {
+  const { user, error } = await requirePermission(request, env, cors, null);
+  if (error) return { error };
+  if (!user.permissions.length) return { error: json({ error: "AdminRequired" }, 403, cors) };
+  return { user };
+}
+// Guard for acting on another account: non-admins can never touch admins,
+// and nobody (except the owner themselves via normal account settings) can
+// touch the owner account through the panel.
+function guardTarget(actor, target, cors) {
+  if (target.id === OWNER_USER_ID && actor.id !== OWNER_USER_ID)
+    return json({ error: "OwnerProtected", message: "The site owner account cannot be changed from the panel." }, 403, cors);
+  if (target.is_admin && !actor.is_admin)
+    return json({ error: "AdminRequired", message: "Only admins can do that to an admin account." }, 403, cors);
+  return null;
+}
+async function countEffectiveHolders(env, permission, excludeUserId = null) {
+  const { results } = await env.DB.prepare(
+    `SELECT u.* FROM users u WHERE u.is_admin=1 OR u.is_mod=1 OR u.id IN (SELECT user_id FROM user_permissions WHERE permission=? AND granted=1)`)
+    .bind(permission).all();
+  let n = 0;
+  for (const u of results) {
+    if (excludeUserId && u.id === excludeUserId) continue;
+    if ((await effectivePermissions(env, u)).includes(permission)) n++;
+  }
+  return n;
 }
 async function targetUser(env, name) {
   await ensureAccountColumns(env);
@@ -1369,13 +1526,15 @@ async function v1SetPfp(request, env, url, cors) {
   return r.error || json({ ok: true }, 200, cors);
 }
 async function v1SetPfpAdmin(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { user, error } = await requirePermission(request, env, cors, "edit_users"); if (error) return error;
   // target is a form field; peek by cloning
   const clone = request.clone();
   let target = ""; try { target = (await clone.formData()).get("target") || ""; } catch {}
   const t = await targetUser(env, target);
   if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (t.id !== user.id) { const guard = guardTarget(user, t, cors); if (guard) return guard; }
   const r = await storeAvatar(env, t.id, request, cors);
+  if (!r.error) await audit(env, user, "set_avatar", "user", t.username);
   return r.error || json({ ok: true }, 200, cors);
 }
 async function v1SetBio(request, env, url, cors) {
@@ -1385,10 +1544,12 @@ async function v1SetBio(request, env, url, cors) {
   return json({ ok: true }, 200, cors);
 }
 async function v1SetBioAdmin(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { user, error } = await requirePermission(request, env, cors, "edit_users"); if (error) return error;
   const body = await readJson(request); const t = await targetUser(env, body && body.target);
   if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (t.id !== user.id) { const guard = guardTarget(user, t, cors); if (guard) return guard; }
   await env.DB.prepare("UPDATE users SET bio=? WHERE id=?").bind(cleanString(body.bio, 2000), t.id).run();
+  await audit(env, user, "edit_bio", "user", t.username);
   return json({ ok: true }, 200, cors);
 }
 async function v1PrivateProfile(request, env, url, cors) {
@@ -1417,7 +1578,8 @@ async function v1ChangePassword(request, env, url, cors) {
   const { hash } = await hashPassword(oldPw, full.password_salt);
   if (!timingSafeEqual(hash, full.password_hash)) return json({ error: "WrongPassword" }, 401, cors);
   const fresh = await hashPassword(newPw);
-  await env.DB.prepare("UPDATE users SET password_salt=?, password_hash=? WHERE id=?").bind(fresh.salt, fresh.hash, user.id).run();
+  await ensureAccountColumns(env);
+  await env.DB.prepare("UPDATE users SET password_salt=?, password_hash=?, must_change_password=0 WHERE id=?").bind(fresh.salt, fresh.hash, user.id).run();
   await env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(user.id).run();
   const token = await createSession(env, user.id);
   return json({ ok: true, token }, 200, cors);
@@ -1439,10 +1601,12 @@ async function v1ChangeUsername(request, env, url, cors) {
   return json({ ok: true, token, username: cleanString(body.newUsername, 24) }, 200, cors);
 }
 async function v1ChangeUsernameAdmin(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { user, error } = await requirePermission(request, env, cors, "edit_users"); if (error) return error;
   const body = await readJson(request); const t = await targetUser(env, body && body.target);
   if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (t.id !== user.id) { const guard = guardTarget(user, t, cors); if (guard) return guard; }
   const err = await renameUser(env, t.id, cleanString(body.newUsername, 24), cors);
+  if (!err) await audit(env, user, "rename_user", "user", t.username, cleanString(body.newUsername, 24));
   return err || json({ ok: true }, 200, cors);
 }
 async function v1GetOttCode(request, env, url, cors) {
@@ -1512,81 +1676,105 @@ async function v1SetFeatured(request, env, url, cors) {
   return json({ ok: true }, 200, cors);
 }
 async function v1GetAdmins(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { error } = await requirePermission(request, env, cors, "view_users"); if (error) return error;
   const { results } = await env.DB.prepare("SELECT username FROM users WHERE is_admin=1 ORDER BY username").all();
   return json({ admins: results }, 200, cors);
 }
 async function v1GetMods(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { error } = await requirePermission(request, env, cors, "view_users"); if (error) return error;
   const { results } = await env.DB.prepare("SELECT username FROM users WHERE is_mod=1 AND is_admin=0 ORDER BY username").all();
   return json({ mods: results }, 200, cors);
 }
 async function v1AssignPosition(request, env, url, cors) {
-  const { user, error } = await requireAdmin(request, env, cors); if (error) return error;
-  if (!user.is_admin) return json({ error: "AdminRequired" }, 403, cors);
+  const { user, error } = await requirePermission(request, env, cors, "change_roles"); if (error) return error;
   const body = await readJson(request); const t = await targetUser(env, body && body.target);
   if (!t) return json({ error: "UserNotFound" }, 404, cors);
-  if (t.id === user.id && !body.admin) return json({ error: "CannotDemoteSelf" }, 400, cors);
-  await env.DB.prepare("UPDATE users SET is_admin=?, is_mod=? WHERE id=?").bind(body.admin ? 1 : 0, body.approver ? 1 : 0, t.id).run();
-  return json({ ok: true }, 200, cors);
+  const wantAdmin = Boolean(body.admin), wantMod = Boolean(body.approver ?? body.mod);
+  if (t.id === user.id) return json({ error: "CannotChangeOwnRole", message: "You cannot change your own role." }, 400, cors);
+  const guard = guardTarget(user, t, cors); if (guard) return guard;
+  if (!user.is_admin && (wantAdmin || t.is_admin))
+    return json({ error: "AdminRequired", message: "Only admins can grant or remove admin." }, 403, cors);
+  if (t.is_admin && !wantAdmin) {
+    const admins = await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE is_admin=1").first();
+    if (admins.n <= 1) return json({ error: "LastAdmin", message: "Cannot remove the last admin." }, 400, cors);
+    if ((await countEffectiveHolders(env, "manage_permissions", t.id)) < 1)
+      return json({ error: "LastPermissionManager", message: "Cannot remove the last person who can manage permissions." }, 400, cors);
+  }
+  await env.DB.prepare("UPDATE users SET is_admin=?, is_mod=? WHERE id=?").bind(wantAdmin ? 1 : 0, wantMod ? 1 : 0, t.id).run();
+  await audit(env, user, "change_role", "user", t.username, wantAdmin ? "admin" : wantMod ? "mod" : "user");
+  return json({ ok: true, role: wantAdmin ? "admin" : wantMod ? "mod" : "user" }, 200, cors);
 }
 function cleanBadges(list) { return Array.isArray(list) ? [...new Set(list.filter(x => typeof x === "string" && /^[a-z0-9_-]{1,64}$/i.test(x)))].slice(0, 50) : []; }
 async function v1SetBadges(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { user, error } = await requirePermission(request, env, cors, "manage_badges"); if (error) return error;
   const body = await readJson(request); const t = await targetUser(env, body && body.target);
   if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (t.id !== user.id) { const guard = guardTarget(user, t, cors); if (guard) return guard; }
   await env.DB.prepare("UPDATE users SET badges_json=? WHERE id=?").bind(JSON.stringify(cleanBadges(body.badges)), t.id).run();
-  return json({ ok: true }, 200, cors);
+  await audit(env, user, "set_badges", "user", t.username, cleanBadges(body.badges).join(","));
+  return json({ ok: true, badges: cleanBadges(body.badges) }, 200, cors);
 }
 async function v1SetBadgesMultiple(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { user, error } = await requirePermission(request, env, cors, "manage_badges"); if (error) return error;
   const body = await readJson(request);
   for (const name of (Array.isArray(body && body.targets) ? body.targets : [])) {
     const t = await targetUser(env, name); if (!t) continue;
     const next = body.removing ? parseBadges(t).filter(b => !cleanBadges(body.badges).includes(b))
       : [...new Set([...parseBadges(t), ...cleanBadges(body.badges)])];
+    if (t.id !== user.id && guardTarget(user, t, cors)) continue;
     await env.DB.prepare("UPDATE users SET badges_json=? WHERE id=?").bind(JSON.stringify(next), t.id).run();
+    await audit(env, user, body.removing ? "remove_badges" : "award_badges", "user", t.username, cleanBadges(body.badges).join(","));
   }
   return json({ ok: true }, 200, cors);
 }
 async function v1Ban(request, env, url, cors) {
-  const { user, error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { user, error } = await requirePermission(request, env, cors, "ban_users"); if (error) return error;
   const body = await readJson(request); const t = await targetUser(env, body && body.target);
   if (!t) return json({ error: "UserNotFound" }, 404, cors);
-  if (t.id === user.id) return json({ error: "CannotBanSelf" }, 400, cors);
-  if (t.is_admin && !user.is_admin) return json({ error: "AdminRequired" }, 403, cors);
+  if (t.id === user.id) return json({ error: "CannotBanSelf", message: "You cannot ban yourself." }, 400, cors);
+  const guard = guardTarget(user, t, cors); if (guard) return guard;
   const banned = body.toggle === false || body.banned === false ? 0 : 1;
   const until = Number(body.time || body.duration || 0);
   await env.DB.prepare("UPDATE users SET banned=?, ban_reason=?, unban_time=? WHERE id=?")
     .bind(banned, cleanString(body.reason, 500), banned && until ? Date.now() + until : 0, t.id).run();
   if (banned) await env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(t.id).run();
-  return json({ ok: true }, 200, cors);
+  await audit(env, user, banned ? "ban_user" : "unban_user", "user", t.username,
+    banned ? `${cleanString(body.reason, 200)}${until ? ` (${until}ms)` : " (permanent)"}` : "");
+  return json({ ok: true, banned: Boolean(banned) }, 200, cors);
 }
 async function v1DeleteAccount(request, env, url, cors) {
-  const { user, error } = await requireAdmin(request, env, cors); if (error) return error;
-  if (!user.is_admin) return json({ error: "AdminRequired" }, 403, cors);
+  const { user, error } = await requirePermission(request, env, cors, "delete_users"); if (error) return error;
   const body = await readJson(request); const t = await targetUser(env, body && body.target);
   if (!t) return json({ error: "UserNotFound" }, 404, cors);
-  if (t.id === user.id) return json({ error: "CannotDeleteSelf" }, 400, cors);
+  if (t.id === user.id) return json({ error: "CannotDeleteSelf", message: "You cannot delete your own account from the panel." }, 400, cors);
+  const guard = guardTarget(user, t, cors); if (guard) return guard;
+  if (t.is_admin) {
+    const admins = await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE is_admin=1").first();
+    if (admins.n <= 1) return json({ error: "LastAdmin", message: "Cannot delete the last admin." }, 400, cors);
+  }
+  await audit(env, user, "delete_user", "user", t.username);
   await deleteUserCompletely(env, t);
   return json({ ok: true }, 200, cors);
 }
-function v1AdminEmpty(key) {
+function v1AdminEmpty(key, permission = "view_reports") {
   return async (request, env, url, cors) => {
-    const { error } = await requireAdmin(request, env, cors); if (error) return error;
+    const { error } = await requirePermission(request, env, cors, permission); if (error) return error;
     return json({ [key]: [] }, 200, cors);
   };
 }
 async function v1AdminEmptyList(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { error } = await requirePermission(request, env, cors, "view_users"); if (error) return error;
   return json([], 200, cors);
 }
-async function v1AdminOk(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
-  return json({ ok: true }, 200, cors);
+function v1AdminOk(permission = "site_settings") {
+  return async (request, env, url, cors) => {
+    const { user, error } = await requirePermission(request, env, cors, permission); if (error) return error;
+    await audit(env, user, "admin_noop", "route", url.pathname);
+    return json({ ok: true }, 200, cors);
+  };
 }
 async function v1GetReports(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { error } = await requirePermission(request, env, cors, "view_reports"); if (error) return error;
   await ensureAccountColumns(env);
   const type = url.searchParams.get("type");
   const target = url.searchParams.get("target");
@@ -1615,10 +1803,11 @@ async function v1GetReports(request, env, url, cors) {
   return json({ reports: [...groups.values()] }, 200, cors);
 }
 async function v1ResolveReport(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { user, error } = await requirePermission(request, env, cors, "act_reports"); if (error) return error;
   const body = await readJson(request); await ensureAccountColumns(env);
   if (body && body.target) await env.DB.prepare("UPDATE reports SET resolved=1 WHERE type=? AND target_id=?").bind(cleanString(body.type,32)||"project", String(body.target)).run();
   else await env.DB.prepare("UPDATE reports SET resolved=1 WHERE id=?").bind(Number(body && (body.id ?? body.reportID))).run();
+  await audit(env, user, "resolve_report", "report", String((body && (body.target ?? body.id ?? body.reportID)) || ""), cleanString(body && body.type, 32));
   return json({ ok: true }, 200, cors);
 }
 async function v1SendReport(request, env, url, cors) {
@@ -1652,13 +1841,14 @@ async function setSetting(env, key, value) {
   await env.DB.prepare("INSERT INTO site_settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(key, value).run();
 }
 async function v1GetSettingList(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { error } = await requirePermission(request, env, cors, "site_settings"); if (error) return error;
   try { return json(JSON.parse(await getSetting(env, "profanity", "[]")), 200, cors); } catch { return json([], 200, cors); }
 }
 async function v1SetProfanity(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { user, error } = await requirePermission(request, env, cors, "site_settings"); if (error) return error;
   const body = await readJson(request);
   await setSetting(env, "profanity", typeof (body && body.json) === "string" ? body.json : JSON.stringify(body || []));
+  await audit(env, user, "site_setting", "setting", "profanity");
   return json({ ok: true }, 200, cors);
 }
 async function v1GetPolicy(request, env, url, cors) {
@@ -1666,14 +1856,17 @@ async function v1GetPolicy(request, env, url, cors) {
 }
 function v1ToggleSetting(key) {
   return async (request, env, url, cors) => {
-    const { error } = await requireAdmin(request, env, cors); if (error) return error;
+    const { user, error } = await requirePermission(request, env, cors, "site_settings"); if (error) return error;
     const body = await readJson(request);
     await setSetting(env, key, body && body.toggle ? "off" : "on");
+    await audit(env, user, "site_setting", "setting", key, body && body.toggle ? "off" : "on");
     return json({ ok: true }, 200, cors);
   };
 }
 async function v1ProjectAdminAction(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const actionName = url.pathname.split("/").pop();
+  const needed = ["manualfeature", "setCanBeFeatured"].includes(actionName) ? "feature_projects" : "delete_projects";
+  const { user, error } = await requirePermission(request, env, cors, needed); if (error) return error;
   await ensureProjectColumns(env);
   const body = await readJson(request);
   const id = Number(body && (body.projectID ?? body.projectId ?? body.id ?? body.project));
@@ -1699,6 +1892,7 @@ async function v1ProjectAdminAction(request, env, url, cors) {
   }
   // modmessage/modresponse/deletemodmessage/dispute: accepted, no stored
   // message system yet (reports queue is the moderation channel).
+  await audit(env, user, `project_${action}`, "project", id, p.title || "");
   return json({ ok: true }, 200, cors);
 }
 async function v1Interaction(request, env, url, cors, [kind]) {
@@ -1717,8 +1911,8 @@ async function v1Interaction(request, env, url, cors, [kind]) {
 // ---------- batch 3: site content (broadcasts/news/changes/what's new) ----------
 // One table, `type` distinguishes: broadcast | news | change | whatsnew.
 // Public reads only return published, currently-active rows. All writes go
-// through requireAdmin(), which requires a signed-in admin OR mod
-// (is_admin=1 or is_mod=1) checked server-side against D1.
+// through requirePermission(..., "manage_content") checked server-side
+// against D1 (admins and mods have it by default; see batch 2 permissions).
 const CONTENT_TYPES = ["broadcast", "news", "change", "whatsnew"];
 let contentTablesReady = false;
 async function ensureContentTables(env) {
@@ -1855,7 +2049,7 @@ function cleanContentInput(body) {
   };
 }
 async function v1AdminContentList(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { error } = await requirePermission(request, env, cors, "manage_content"); if (error) return error;
   await ensureContentTables(env);
   const type = normaliseContentType(url.searchParams.get("type") || "");
   const { results } = type
@@ -1864,7 +2058,7 @@ async function v1AdminContentList(request, env, url, cors) {
   return json({ items: results.map(contentRow) }, 200, cors);
 }
 async function v1AdminContentCreate(request, env, url, cors) {
-  const { user, error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { user, error } = await requirePermission(request, env, cors, "manage_content"); if (error) return error;
   const input = cleanContentInput(await readJson(request));
   if (!input) return json({ error: "InvalidContentType" }, 400, cors);
   if (!input.title && !input.body) return json({ error: "TitleOrBodyRequired", message: "Give it a title or some text first." }, 400, cors);
@@ -1874,10 +2068,11 @@ async function v1AdminContentCreate(request, env, url, cors) {
      VALUES (?,?,?,?,?,?,?,?,?,?)`)
     .bind(input.type, input.title, input.body, input.link_url, input.image_url, user.id, user.username, input.published, input.starts_at, input.expires_at).run();
   const row = await env.DB.prepare("SELECT * FROM site_content WHERE id=?").bind(res.meta.last_row_id).first();
+  await audit(env, user, "content_create", "content", row.id, `${input.type}: ${input.title}`);
   return json({ ok: true, item: contentRow(row) }, 201, cors);
 }
 async function v1AdminContentUpdate(request, env, url, cors, params) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { user, error } = await requirePermission(request, env, cors, "manage_content"); if (error) return error;
   const body = await readJson(request);
   const id = Number((params && params[0]) || (body && body.id));
   if (!id) return json({ error: "IdRequired" }, 400, cors);
@@ -1890,17 +2085,19 @@ async function v1AdminContentUpdate(request, env, url, cors, params) {
   await env.DB.prepare(
     `UPDATE site_content SET type=?,title=?,body=?,link_url=?,image_url=?,published=?,starts_at=?,expires_at=?,updated_at=datetime('now') WHERE id=?`)
     .bind(input.type, input.title, input.body, input.link_url, input.image_url, input.published, input.starts_at, input.expires_at, id).run();
+  await audit(env, user, "content_update", "content", id, `${input.type}: ${input.title}`);
   const row = await env.DB.prepare("SELECT * FROM site_content WHERE id=?").bind(id).first();
   return json({ ok: true, item: contentRow(row) }, 200, cors);
 }
 async function v1AdminContentDelete(request, env, url, cors, params) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { user, error } = await requirePermission(request, env, cors, "manage_content"); if (error) return error;
   const body = request.method === "DELETE" ? null : await readJson(request);
   const id = Number((params && params[0]) || (body && body.id) || url.searchParams.get("id"));
   if (!id) return json({ error: "IdRequired" }, 400, cors);
   await ensureContentTables(env);
   const res = await env.DB.prepare("DELETE FROM site_content WHERE id=?").bind(id).run();
   if (!res.meta.changes) return json({ error: "ContentNotFound" }, 404, cors);
+  await audit(env, user, "content_delete", "content", id);
   return json({ ok: true }, 200, cors);
 }
 
@@ -1938,8 +2135,9 @@ async function v1DeleteComment(request, env, url, cors) {
   const commentId = Number(body && (body.commentID ?? body.commentId ?? body.id));
   const comment = await env.DB.prepare("SELECT * FROM comments WHERE id=?").bind(commentId).first();
   if (!comment) return json({ error: "CommentNotFound" }, 404, cors);
-  if (comment.user_id !== user.id && !user.is_admin) return json({ error: "CommentNotFound" }, 404, cors);
+  if (comment.user_id !== user.id && !(await hasPermission(env, user, "delete_comments"))) return json({ error: "CommentNotFound" }, 404, cors);
   await env.DB.prepare("DELETE FROM comments WHERE id=?").bind(commentId).run();
+  if (comment.user_id !== user.id) await audit(env, user, "delete_comment", "comment", commentId);
   return json({ ok: true }, 200, cors);
 }
 async function projectWrapperPayload(env, p) {
@@ -1965,7 +2163,7 @@ async function v1DownloadProject(request, env, url, cors) {
   return json(payload, 200, { ...cors, "Content-Disposition": `attachment; filename="${safeTitle}.pmp.json"` });
 }
 async function v1DownloadHardReject(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { error } = await requirePermission(request, env, cors, "view_reports"); if (error) return error;
   await ensureProjectColumns(env);
   const id = Number(url.searchParams.get("project") || url.searchParams.get("projectID"));
   const p = await env.DB.prepare("SELECT * FROM projects WHERE id=?").bind(id).first();
@@ -2009,6 +2207,7 @@ async function deleteUserCompletely(env, target) {
     ["DELETE FROM oauth_codes WHERE user_id=?", target.id],
     ["DELETE FROM oauth_identities WHERE user_id=?", target.id],
     ["DELETE FROM sessions WHERE user_id=?", target.id],
+    ["DELETE FROM user_permissions WHERE user_id=?", target.id],
     ["DELETE FROM projects WHERE user_id=?", target.id],
     ["DELETE FROM users WHERE id=?", target.id],
   ];
@@ -2031,14 +2230,14 @@ async function v1DeleteOwnAccount(request, env, url, cors) {
   return json({ ok: true }, 200, { ...cors, "Set-Cookie": sessionCookie("", 0) });
 }
 async function v1AdminErrors(request, env, url, cors) {
-  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { error } = await requirePermission(request, env, cors, "view_error_log"); if (error) return error;
   await ensurePart3Tables(env);
   const { results } = await env.DB.prepare("SELECT id, route, method, message, created_at FROM error_log ORDER BY id DESC LIMIT 50").all();
   return json({ errors: results, note: "Also see Cloudflare dashboard > Workers > blockaburra-api > Logs for live tail." }, 200, cors);
 }
 async function v1AdminExport(request, env, url, cors) {
-  const { user, error } = await requireAdmin(request, env, cors); if (error) return error;
-  if (!user.is_admin) return json({ error: "AdminRequired" }, 403, cors);
+  const { user, error } = await requirePermission(request, env, cors, "export_data"); if (error) return error;
+  await audit(env, user, "export_data", "site", "");
   await ensureProjectColumns(env); await ensureAccountColumns(env); await ensurePart3Tables(env);
   const tables = {
     users: "SELECT id, username, email, is_admin, created_at FROM users",
@@ -2055,6 +2254,362 @@ async function v1AdminExport(request, env, url, cors) {
   }
   return json(out, 200, { ...cors, "Content-Disposition": 'attachment; filename="blockaburra-d1-export.json"' });
 }
+// ---------- batch 2: expanded control panel endpoints ----------
+function pageParams(url, defaultSize = 25) {
+  const page = Math.max(parseInt(url.searchParams.get("page") || "1", 10) || 1, 1);
+  const pageSize = Math.min(Math.max(parseInt(url.searchParams.get("pageSize") || String(defaultSize), 10) || defaultSize, 1), 100);
+  return { page, pageSize, offset: (page - 1) * pageSize };
+}
+async function v1MyPermissions(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, null); if (error) return error;
+  return json({ username: user.username, id: user.id, role: roleOf(user),
+    isAdmin: Boolean(user.is_admin), isMod: Boolean(user.is_mod),
+    permissions: user.permissions, panelAccess: user.permissions.length > 0,
+    catalogue: PERMISSION_CATALOGUE, modPermissions: MOD_PERMISSIONS }, 200, cors);
+}
+function adminUserShape(u, actor) {
+  const canSeeEmail = actor.permissions.includes("edit_users") || actor.permissions.includes("export_data");
+  return { id: u.id, username: u.username, email: canSeeEmail ? u.email : "",
+    role: roleOf(u), isAdmin: Boolean(u.is_admin), isMod: Boolean(u.is_mod),
+    banned: Boolean(u.banned), banReason: u.ban_reason || "", unbanTime: u.unban_time || 0,
+    badges: parseBadges(u), bio: u.bio || "", joined: u.created_at,
+    projectCount: u.project_count ?? undefined, mustChangePassword: Boolean(u.must_change_password) };
+}
+async function v1AdminUsers(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, "view_users"); if (error) return error;
+  await ensureAccountColumns(env); await ensureProjectColumns(env);
+  const { page, pageSize, offset } = pageParams(url);
+  const q = cleanString(url.searchParams.get("search"), 64);
+  const role = cleanString(url.searchParams.get("role"), 16);
+  const banned = url.searchParams.get("banned");
+  let where = "WHERE 1=1"; const binds = [];
+  if (q) { where += " AND (u.username LIKE ? ESCAPE '\\' OR u.email LIKE ? ESCAPE '\\')"; binds.push(`%${escapeLike(q)}%`, `%${escapeLike(q)}%`); }
+  if (role === "admin") where += " AND u.is_admin=1";
+  else if (role === "mod") where += " AND u.is_mod=1 AND u.is_admin=0";
+  else if (role === "user") where += " AND u.is_admin=0 AND u.is_mod=0";
+  if (banned === "1" || banned === "true") where += " AND u.banned=1";
+  if (banned === "0" || banned === "false") where += " AND u.banned=0";
+  const total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM users u ${where}`).bind(...binds).first()).n;
+  const { results } = await env.DB.prepare(
+    `SELECT u.*, (SELECT COUNT(*) FROM projects p WHERE p.user_id=u.id) AS project_count
+       FROM users u ${where} ORDER BY u.id ASC LIMIT ? OFFSET ?`).bind(...binds, pageSize, offset).all();
+  return json({ users: results.map(u => adminUserShape(u, user)), total, page, pageSize,
+    pages: Math.max(Math.ceil(total / pageSize), 1) }, 200, cors);
+}
+async function v1AdminUserGet(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, "view_users"); if (error) return error;
+  const t = await targetUser(env, url.searchParams.get("target"));
+  if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  await ensureProjectColumns(env);
+  const counts = await env.DB.prepare(
+    `SELECT (SELECT COUNT(*) FROM projects WHERE user_id=?) AS projects,
+            (SELECT COUNT(*) FROM comments WHERE user_id=?) AS comments,
+            (SELECT COUNT(*) FROM reports WHERE target_id=? AND resolved=0) AS openReports`)
+    .bind(t.id, t.id, t.username).first();
+  const out = adminUserShape(t, user);
+  out.counts = counts;
+  out.permissions = await effectivePermissions(env, t);
+  return json({ user: out }, 200, cors);
+}
+async function v1AdminUserUpdate(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, "edit_users"); if (error) return error;
+  const body = await readJson(request);
+  const t = await targetUser(env, body && body.target);
+  if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (t.id !== user.id) { const guard = guardTarget(user, t, cors); if (guard) return guard; }
+  const changes = [];
+  if (body.username !== undefined && cleanString(body.username, 24) !== t.username) {
+    const err = await renameUser(env, t.id, cleanString(body.username, 24), cors);
+    if (err) return err;
+    changes.push(`username ${t.username} -> ${cleanString(body.username, 24)}`);
+  }
+  if (body.bio !== undefined) {
+    await env.DB.prepare("UPDATE users SET bio=? WHERE id=?").bind(cleanString(body.bio, 2000), t.id).run();
+    changes.push("bio");
+  }
+  if (body.email !== undefined) {
+    const email = cleanString(body.email, 254).toLowerCase();
+    if (!isValidEmail(email)) return json({ error: "InvalidEmail" }, 400, cors);
+    const taken = await env.DB.prepare("SELECT id FROM users WHERE email=? AND id<>?").bind(email, t.id).first();
+    if (taken) return json({ error: "EmailTaken" }, 409, cors);
+    await env.DB.prepare("UPDATE users SET email=? WHERE id=?").bind(email, t.id).run();
+    changes.push("email");
+  }
+  if (body.avatarReset) {
+    const fresh = await env.DB.prepare("SELECT avatar_key FROM users WHERE id=?").bind(t.id).first();
+    if (fresh && fresh.avatar_key && b2Configured(env)) await b2Delete(env, fresh.avatar_key);
+    await env.DB.prepare("UPDATE users SET avatar_key=NULL, avatar_type=NULL WHERE id=?").bind(t.id).run();
+    changes.push("avatar reset");
+  }
+  if (!changes.length) return json({ error: "NothingToChange" }, 400, cors);
+  await audit(env, user, "edit_user", "user", t.username, changes.join(", "));
+  const fresh = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(t.id).first();
+  return json({ ok: true, user: adminUserShape(fresh, user) }, 200, cors);
+}
+async function v1AdminResetPassword(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, "reset_passwords"); if (error) return error;
+  const body = await readJson(request);
+  const t = await targetUser(env, body && body.target);
+  if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (t.id === user.id) return json({ error: "CannotResetOwnPassword", message: "Use Change password in Settings for your own account." }, 400, cors);
+  const guard = guardTarget(user, t, cors); if (guard) return guard;
+  let temp = typeof (body && body.temporaryPassword) === "string" ? body.temporaryPassword : "";
+  if (temp && temp.length < 10) return json({ error: "PasswordTooShort", message: "Temporary password must be at least 10 characters." }, 400, cors);
+  if (!temp) temp = "Bb-" + bytesToHex(crypto.getRandomValues(new Uint8Array(9)));
+  const fresh = await hashPassword(temp);
+  await ensureAccountColumns(env);
+  await env.DB.prepare("UPDATE users SET password_salt=?, password_hash=?, must_change_password=1 WHERE id=?")
+    .bind(fresh.salt, fresh.hash, t.id).run();
+  await env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(t.id).run();
+  await audit(env, user, "reset_password", "user", t.username, "temporary password set, change forced");
+  // Returned once to the admin who asked; never stored or logged in plain text.
+  return json({ ok: true, username: t.username, temporaryPassword: temp, mustChangePassword: true }, 200, cors);
+}
+async function permissionStateFor(env, t) {
+  await ensureAccountColumns(env);
+  const { results } = await env.DB.prepare("SELECT permission, granted FROM user_permissions WHERE user_id=?").bind(t.id).all();
+  const overrides = {};
+  for (const r of results) if (ALL_PERMISSIONS.includes(r.permission)) overrides[r.permission] = Boolean(r.granted);
+  return { username: t.username, id: t.id, role: roleOf(t), isAdmin: Boolean(t.is_admin), isMod: Boolean(t.is_mod),
+    roleDefaults: roleDefaults(t), overrides, effective: await effectivePermissions(env, t),
+    catalogue: PERMISSION_CATALOGUE, modPermissions: MOD_PERMISSIONS };
+}
+async function v1AdminPermissionsGet(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, null); if (error) return error;
+  const targetName = url.searchParams.get("target") || user.username;
+  const t = await targetUser(env, targetName);
+  if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (t.id !== user.id && !user.permissions.includes("manage_permissions"))
+    return json({ error: "PermissionRequired", permission: "manage_permissions" }, 403, cors);
+  return json(await permissionStateFor(env, t), 200, cors);
+}
+const SENSITIVE_PERMISSIONS = ["manage_permissions", "change_roles", "delete_users", "site_settings", "export_data", "reset_passwords"];
+async function v1AdminPermissionsSet(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, "manage_permissions"); if (error) return error;
+  const body = await readJson(request);
+  const t = await targetUser(env, body && body.target);
+  if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (t.id === user.id) return json({ error: "CannotChangeOwnPermissions", message: "You cannot change your own permissions." }, 400, cors);
+  const guard = guardTarget(user, t, cors); if (guard) return guard;
+  const wanted = body && body.permissions && typeof body.permissions === "object" ? body.permissions : null;
+  if (!wanted) return json({ error: "PermissionsRequired" }, 400, cors);
+  for (const [perm, value] of Object.entries(wanted)) {
+    if (!ALL_PERMISSIONS.includes(perm)) return json({ error: "UnknownPermission", permission: perm }, 400, cors);
+    if (value !== true && value !== false && value !== null)
+      return json({ error: "InvalidPermissionValue", permission: perm, message: "Use true (grant), false (revoke) or null (back to role default)." }, 400, cors);
+    // Nobody can hand out a permission they do not hold themselves, and
+    // non-admins can never hand out the sensitive ones (no escalation).
+    if (value === true && !user.permissions.includes(perm))
+      return json({ error: "CannotGrantUnheldPermission", permission: perm }, 403, cors);
+    if (value === true && !user.is_admin && SENSITIVE_PERMISSIONS.includes(perm))
+      return json({ error: "AdminRequired", permission: perm, message: "Only admins can grant that permission." }, 403, cors);
+  }
+  // Lockout: never strip the last effective manage_permissions holder.
+  const before = await effectivePermissions(env, t);
+  const simulated = new Set(before);
+  const defaults = new Set(roleDefaults(t));
+  for (const [perm, value] of Object.entries(wanted)) {
+    if (value === true) simulated.add(perm);
+    else if (value === false) simulated.delete(perm);
+    else if (defaults.has(perm)) simulated.add(perm); else simulated.delete(perm);
+  }
+  if (before.includes("manage_permissions") && !simulated.has("manage_permissions")
+      && (await countEffectiveHolders(env, "manage_permissions", t.id)) < 1)
+    return json({ error: "LastPermissionManager", message: "Cannot remove the last person who can manage permissions." }, 400, cors);
+  const changes = [];
+  for (const [perm, value] of Object.entries(wanted)) {
+    if (value === null)
+      await env.DB.prepare("DELETE FROM user_permissions WHERE user_id=? AND permission=?").bind(t.id, perm).run();
+    else
+      await env.DB.prepare(`INSERT INTO user_permissions (user_id, permission, granted, updated_by, updated_at)
+        VALUES (?,?,?,?,datetime('now')) ON CONFLICT(user_id, permission)
+        DO UPDATE SET granted=excluded.granted, updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
+        .bind(t.id, perm, value ? 1 : 0, user.id).run();
+    changes.push(`${perm}=${value === null ? "default" : value ? "grant" : "revoke"}`);
+  }
+  await audit(env, user, "set_permissions", "user", t.username, changes.join(", "));
+  return json({ ok: true, ...(await permissionStateFor(env, t)) }, 200, cors);
+}
+async function v1AdminProjects(request, env, url, cors) {
+  const { error } = await requireAnyPermission(request, env, cors, ["feature_projects", "delete_projects", "view_reports"]);
+  if (error) return error;
+  await ensureProjectColumns(env);
+  const { page, pageSize, offset } = pageParams(url);
+  const q = cleanString(url.searchParams.get("search"), 64);
+  const author = cleanString(url.searchParams.get("author"), 24);
+  let where = "WHERE 1=1"; const binds = [];
+  if (q) { where += " AND p.title LIKE ? ESCAPE '\\'"; binds.push(`%${escapeLike(q)}%`); }
+  if (author) { where += " AND u.username=? COLLATE NOCASE"; binds.push(author); }
+  const total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM projects p JOIN users u ON u.id=p.user_id ${where}`).bind(...binds).first()).n;
+  const { results } = await env.DB.prepare(
+    `SELECT p.id, p.title, p.is_public, p.featured, p.can_be_featured, p.rejected, p.views, p.created_at, p.updated_at,
+            u.username AS author,
+            (SELECT COUNT(*) FROM likes l WHERE l.project_id=p.id) AS like_count,
+            (SELECT COUNT(*) FROM comments c WHERE c.project_id=p.id) AS comment_count
+       FROM projects p JOIN users u ON u.id=p.user_id ${where}
+      ORDER BY p.id DESC LIMIT ? OFFSET ?`).bind(...binds, pageSize, offset).all();
+  return json({ projects: results.map(p => ({ ...p, isPublic: Boolean(p.is_public), featured: Boolean(p.featured),
+      canBeFeatured: Boolean(p.can_be_featured) })), total, page, pageSize,
+    pages: Math.max(Math.ceil(total / pageSize), 1) }, 200, cors);
+}
+async function v1AdminProjectDelete(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, "delete_projects"); if (error) return error;
+  await ensureProjectColumns(env);
+  const body = await readJson(request);
+  const id = Number(body && (body.id ?? body.projectID ?? body.projectId));
+  const p = await env.DB.prepare("SELECT * FROM projects WHERE id=?").bind(id).first();
+  if (!p) return json({ error: "ProjectNotFound" }, 404, cors);
+  await deleteProjectFiles(env, p);
+  await env.DB.prepare("DELETE FROM comments WHERE project_id=?").bind(id).run();
+  await env.DB.prepare("DELETE FROM likes WHERE project_id=?").bind(id).run();
+  await env.DB.prepare("DELETE FROM favourites WHERE project_id=?").bind(id).run();
+  try { await env.DB.prepare("DELETE FROM studio_projects WHERE project_id=?").bind(id).run(); } catch {}
+  await env.DB.prepare("DELETE FROM projects WHERE id=?").bind(id).run();
+  await audit(env, user, "delete_project", "project", id, p.title || "");
+  return json({ ok: true }, 200, cors);
+}
+async function v1AdminComments(request, env, url, cors) {
+  const { error } = await requireAnyPermission(request, env, cors, ["delete_comments", "view_reports"]);
+  if (error) return error;
+  const { page, pageSize, offset } = pageParams(url);
+  const q = cleanString(url.searchParams.get("search"), 64);
+  const author = cleanString(url.searchParams.get("author"), 24);
+  let where = "WHERE 1=1"; const binds = [];
+  if (q) { where += " AND c.body LIKE ? ESCAPE '\\'"; binds.push(`%${escapeLike(q)}%`); }
+  if (author) { where += " AND u.username=? COLLATE NOCASE"; binds.push(author); }
+  const total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM comments c JOIN users u ON u.id=c.user_id ${where}`).bind(...binds).first()).n;
+  const { results } = await env.DB.prepare(
+    `SELECT c.id, c.body, c.created_at, c.project_id, u.username AS author, p.title AS project_title
+       FROM comments c JOIN users u ON u.id=c.user_id LEFT JOIN projects p ON p.id=c.project_id ${where}
+      ORDER BY c.id DESC LIMIT ? OFFSET ?`).bind(...binds, pageSize, offset).all();
+  return json({ comments: results, total, page, pageSize, pages: Math.max(Math.ceil(total / pageSize), 1) }, 200, cors);
+}
+async function v1AdminCommentDelete(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, "delete_comments"); if (error) return error;
+  const body = await readJson(request);
+  const id = Number(body && (body.id ?? body.commentID ?? body.commentId));
+  const c = await env.DB.prepare("SELECT * FROM comments WHERE id=?").bind(id).first();
+  if (!c) return json({ error: "CommentNotFound" }, 404, cors);
+  await env.DB.prepare("DELETE FROM comments WHERE id=?").bind(id).run();
+  await audit(env, user, "delete_comment", "comment", id, String(c.body || "").slice(0, 120));
+  return json({ ok: true }, 200, cors);
+}
+async function v1AdminCommunities(request, env, url, cors) {
+  const { error } = await requirePermission(request, env, cors, "manage_communities"); if (error) return error;
+  await ensureCommunityTables(env);
+  const { page, pageSize, offset } = pageParams(url);
+  const q = cleanString(url.searchParams.get("search"), 64);
+  const where = q ? "WHERE c.name LIKE ? ESCAPE '\\'" : ""; const binds = q ? [`%${escapeLike(q)}%`] : [];
+  const total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM communities c ${where}`).bind(...binds).first()).n;
+  const { results } = await env.DB.prepare(
+    `SELECT c.id, c.name, c.description, c.is_public, c.created_at, u.username AS owner,
+            (SELECT COUNT(*) FROM community_members m WHERE m.community_id=c.id) AS member_count,
+            (SELECT COUNT(*) FROM community_messages msg WHERE msg.community_id=c.id AND msg.deleted=0) AS message_count,
+            (SELECT COUNT(*) FROM community_channels ch WHERE ch.community_id=c.id) AS channel_count
+       FROM communities c JOIN users u ON u.id=c.owner_id ${where}
+      ORDER BY c.id DESC LIMIT ? OFFSET ?`).bind(...binds, pageSize, offset).all();
+  return json({ communities: results.map(c => ({ ...c, isPublic: Boolean(c.is_public) })),
+    total, page, pageSize, pages: Math.max(Math.ceil(total / pageSize), 1) }, 200, cors);
+}
+async function v1AdminCommunityDelete(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, "manage_communities"); if (error) return error;
+  await ensureCommunityTables(env);
+  const body = await readJson(request);
+  const id = Number(body && (body.id ?? body.communityId));
+  const c = await env.DB.prepare("SELECT * FROM communities WHERE id=?").bind(id).first();
+  if (!c) return json({ error: "CommunityNotFound" }, 404, cors);
+  await deleteCommunityRows(env, id);
+  await audit(env, user, "delete_community", "community", id, c.name || "");
+  return json({ ok: true }, 200, cors);
+}
+async function v1AdminCommunityMessages(request, env, url, cors) {
+  const { error } = await requirePermission(request, env, cors, "manage_communities"); if (error) return error;
+  await ensureCommunityTables(env);
+  const { page, pageSize, offset } = pageParams(url, 50);
+  const communityId = Number(url.searchParams.get("communityId") || url.searchParams.get("id"));
+  const q = cleanString(url.searchParams.get("search"), 64);
+  let where = "WHERE msg.deleted=0"; const binds = [];
+  if (communityId) { where += " AND msg.community_id=?"; binds.push(communityId); }
+  if (q) { where += " AND msg.body LIKE ? ESCAPE '\\'"; binds.push(`%${escapeLike(q)}%`); }
+  const total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM community_messages msg ${where}`).bind(...binds).first()).n;
+  const { results } = await env.DB.prepare(
+    `SELECT msg.id, msg.body, msg.created_at, msg.community_id, msg.channel_id,
+            u.username AS author, c.name AS community_name, ch.name AS channel_name
+       FROM community_messages msg JOIN users u ON u.id=msg.user_id
+       LEFT JOIN communities c ON c.id=msg.community_id
+       LEFT JOIN community_channels ch ON ch.id=msg.channel_id ${where}
+      ORDER BY msg.id DESC LIMIT ? OFFSET ?`).bind(...binds, pageSize, offset).all();
+  return json({ messages: results, total, page, pageSize, pages: Math.max(Math.ceil(total / pageSize), 1) }, 200, cors);
+}
+async function v1AdminCommunityMessageDelete(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, "manage_communities"); if (error) return error;
+  await ensureCommunityTables(env);
+  const body = await readJson(request);
+  const id = Number(body && (body.id ?? body.messageId));
+  const msg = await env.DB.prepare("SELECT * FROM community_messages WHERE id=?").bind(id).first();
+  if (!msg) return json({ error: "MessageNotFound" }, 404, cors);
+  await env.DB.prepare("UPDATE community_messages SET deleted=1, body='' WHERE id=?").bind(id).run();
+  await audit(env, user, "delete_community_message", "community_message", id, `community ${msg.community_id}`);
+  return json({ ok: true }, 200, cors);
+}
+async function v1AdminReports(request, env, url, cors) {
+  const { error } = await requirePermission(request, env, cors, "view_reports"); if (error) return error;
+  await ensureAccountColumns(env);
+  const { page, pageSize, offset } = pageParams(url);
+  const resolved = url.searchParams.get("resolved");
+  const type = cleanString(url.searchParams.get("type"), 32);
+  let where = "WHERE 1=1"; const binds = [];
+  if (resolved === "0" || resolved === "false") where += " AND r.resolved=0";
+  if (resolved === "1" || resolved === "true") where += " AND r.resolved=1";
+  if (type) { where += " AND r.type=?"; binds.push(type); }
+  const total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM reports r ${where}`).bind(...binds).first()).n;
+  const { results } = await env.DB.prepare(
+    `SELECT r.id, r.type, r.target_id, r.reason, r.resolved, r.created_at, u.username AS reporter
+       FROM reports r LEFT JOIN users u ON u.id=r.reporter_id ${where}
+      ORDER BY r.resolved ASC, r.id DESC LIMIT ? OFFSET ?`).bind(...binds, pageSize, offset).all();
+  return json({ reports: results.map(r => ({ ...r, resolved: Boolean(r.resolved) })),
+    total, page, pageSize, pages: Math.max(Math.ceil(total / pageSize), 1) }, 200, cors);
+}
+async function settingOn(env, key) { try { return (await getSetting(env, key, "on")) !== "off"; } catch { return true; } }
+async function siteSettingsState(env) {
+  return {
+    uploading: (await getSetting(env, "uploading", "on")) !== "off",
+    viewing: (await getSetting(env, "viewing", "on")) !== "off",
+    accountCreation: (await getSetting(env, "accountCreation", "on")) !== "off",
+  };
+}
+async function v1AdminSettingsGet(request, env, url, cors) {
+  const { error } = await requirePermission(request, env, cors, "site_settings"); if (error) return error;
+  return json({ settings: await siteSettingsState(env) }, 200, cors);
+}
+async function v1AdminSettingsSet(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, "site_settings"); if (error) return error;
+  const body = await readJson(request);
+  const changes = [];
+  for (const key of ["uploading", "viewing", "accountCreation"]) {
+    if (body && typeof body[key] === "boolean") {
+      await setSetting(env, key, body[key] ? "on" : "off");
+      changes.push(`${key}=${body[key] ? "on" : "off"}`);
+    }
+  }
+  if (!changes.length) return json({ error: "NothingToChange" }, 400, cors);
+  await audit(env, user, "site_settings", "setting", "", changes.join(", "));
+  return json({ ok: true, settings: await siteSettingsState(env) }, 200, cors);
+}
+async function v1AdminAudit(request, env, url, cors) {
+  const { error } = await requirePermission(request, env, cors, "view_audit_log"); if (error) return error;
+  await ensureAccountColumns(env);
+  const { page, pageSize, offset } = pageParams(url, 50);
+  const q = cleanString(url.searchParams.get("search"), 64);
+  const where = q ? "WHERE (actor_name LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\' OR target_id LIKE ? ESCAPE '\\')" : "";
+  const binds = q ? [`%${escapeLike(q)}%`, `%${escapeLike(q)}%`, `%${escapeLike(q)}%`] : [];
+  const total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM admin_audit_log ${where}`).bind(...binds).first()).n;
+  const { results } = await env.DB.prepare(
+    `SELECT id, actor_id, actor_name, action, target_type, target_id, details, created_at
+       FROM admin_audit_log ${where} ORDER BY id DESC LIMIT ? OFFSET ?`).bind(...binds, pageSize, offset).all();
+  return json({ entries: results, total, page, pageSize, pages: Math.max(Math.ceil(total / pageSize), 1) }, 200, cors);
+}
+
 // Studios (minimal viable)
 function studioShape(r) {
   return { id: r.id, title: r.title, name: r.title, description: r.description || "",
@@ -2227,10 +2782,7 @@ async function communityMembership(env, communityId, userId) {
 }
 async function isSiteStaff(env, user) {
   if (!user) return false;
-  if (user.is_admin) return true;
-  await ensureAccountColumns(env);
-  const full = await env.DB.prepare("SELECT is_admin, is_mod FROM users WHERE id=?").bind(user.id).first();
-  return Boolean(full && (full.is_admin || full.is_mod));
+  return hasPermission(env, user, "manage_communities");
 }
 // Returns {community, member, staff} or {error:Response}. opts.member=true
 // requires membership (site staff bypass for moderation reads/deletes).
