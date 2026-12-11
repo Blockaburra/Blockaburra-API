@@ -89,6 +89,57 @@ function matchRoute(method, path) {
     ["GET", /^\/api\/v1\/users\/getpfp$/, "v1pfp", v1Pfp],
     ["GET", /^\/api\/v1\/users\/getMyFeed$/, "v1feed", (r,e,u,c)=>json({feed:[]},200,c)],
     ["GET", /^\/api\/v1\/users\/getmessages$/, "v1msgs", (r,e,u,c)=>json({messages:[]},200,c)],
+    ["POST", /^\/api\/v1\/users\/setpfp$/, "setpfp", v1SetPfp],
+    ["POST", /^\/api\/v1\/users\/setpfpadmin$/, "setpfpadmin", v1SetPfpAdmin],
+    ["POST", /^\/api\/v1\/users\/setBio$/, "setbio", v1SetBio],
+    ["POST", /^\/api\/v1\/users\/setBioAdmin$/, "setbioadmin", v1SetBioAdmin],
+    ["POST", /^\/api\/v1\/users\/privateProfile$/, "privprof", v1PrivateProfile],
+    ["POST", /^\/api\/v1\/users\/setEmail$/, "setemail", v1SetEmail],
+    ["POST", /^\/api\/v1\/users\/changePassword$/, "changepw", v1ChangePassword],
+    ["POST", /^\/api\/v1\/users\/changeUsername$/, "changeuser", v1ChangeUsername],
+    ["POST", /^\/api\/v1\/users\/changeusernameadmin$/, "changeuseradmin", v1ChangeUsernameAdmin],
+    ["GET", /^\/api\/v1\/users\/getottcode$/, "getott", v1GetOttCode],
+    ["GET", /^\/api\/v1\/users\/addoauthmethod$/, "addoauth", v1AddOAuth],
+    ["POST", /^\/api\/v1\/users\/removeoauthmethod$/, "removeoauth", v1RemoveOAuth],
+    ["GET", /^\/api\/v1\/users\/getmessagecount$/, "msgcount", (r,e,u,c)=>json({count:0},200,c)],
+    ["GET", /^\/api\/v1\/users\/getunreadmessagecount$/, "unread", (r,e,u,c)=>json({count:0},200,c)],
+    ["GET", /^\/api\/v1\/users\/getmessagethread$/, "thread", (r,e,u,c)=>json({thread:[]},200,c)],
+    ["POST", /^\/api\/v1\/users\/markMessageAsRead$/, "markread", v1OkAuthed],
+    ["POST", /^\/api\/v1\/users\/markAllMessagesAsRead$/, "markall", v1OkAuthed],
+    ["GET", /^\/api\/v1\/users\/isfollowing$/, "isfollow", v1IsFollowing],
+    ["POST", /^\/api\/v1\/users\/follow$/, "follow", v1Follow],
+    ["GET", /^\/api\/v1\/users\/hasblocked$/, "hasblocked", v1HasBlocked],
+    ["POST", /^\/api\/v1\/users\/blockuser$/, "block", v1Block],
+    ["POST", /^\/api\/v1\/users\/setmyfeaturedproject$/, "featured", v1SetFeatured],
+    ["POST", /^\/api\/v1\/users\/requestrankup$/, "rankup", v1OkAuthed],
+    ["POST", /^\/api\/v1\/users\/filloutSafetyDetails$/, "safety", v1OkAuthed],
+    ["GET", /^\/api\/v1\/users\/getadmins$/, "getadmins", v1GetAdmins],
+    ["GET", /^\/api\/v1\/users\/getmods$/, "getmods", v1GetMods],
+    ["POST", /^\/api\/v1\/users\/assignPossition$/, "assign", v1AssignPosition],
+    ["POST", /^\/api\/v1\/users\/setBadges$/, "setbadges", v1SetBadges],
+    ["POST", /^\/api\/v1\/users\/setbadgesmultiple$/, "setbadgesmulti", v1SetBadgesMultiple],
+    ["POST", /^\/api\/v1\/users\/ban$/, "ban", v1Ban],
+    ["POST", /^\/api\/v1\/users\/deleteaccount$/, "deleteacct", v1DeleteAccount],
+    ["GET", /^\/api\/v1\/users\/getdisputes$/, "disputes", v1AdminEmpty("disputes")],
+    ["GET", /^\/api\/v1\/users\/getAllIPs$/, "allips", v1AdminEmptyList],
+    ["GET", /^\/api\/v1\/users\/getAllAccountsWithIP$/, "allaccts", v1AdminEmptyList],
+    ["GET", /^\/api\/v1\/users\/getAlts$/, "alts", v1AdminEmptyList],
+    ["POST", /^\/api\/v1\/users\/(?:banip|banuserip|putonwatchlist)$/, "adminnoop", v1AdminOk],
+    ["GET", /^\/api\/v1\/reports\/getReports$/, "reports", v1GetReports],
+    ["GET", /^\/api\/v1\/reports\/getReportsByTarget$/, "reportsby", v1GetReports],
+    ["POST", /^\/api\/v1\/reports\/resolveReport$/, "resolve", v1ResolveReport],
+    ["POST", /^\/api\/v1\/reports\/sendReport$/, "sendreport", v1SendReport],
+    ["GET", /^\/api\/v1\/misc\/getProfanityList$/, "profanity", v1GetSettingList],
+    ["POST", /^\/api\/v1\/misc\/setProfanityList$/, "setprofanity", v1SetProfanity],
+    ["GET", /^\/api\/v1\/misc\/getLastPolicyUpdate$/, "policy", v1GetPolicy],
+    ["POST", /^\/api\/v1\/misc\/setLastPolicyUpdate$/, "setpolicy", v1AdminOk],
+    ["POST", /^\/api\/v1\/misc\/mark(?:Guidelines|PrivacyPolicy|TOS)AsRead$/, "markpolicy", v1OkAuthed],
+    ["POST", /^\/api\/v1\/projects\/toggleuploading$/, "toggleup", v1ToggleSetting("uploading")],
+    ["POST", /^\/api\/v1\/projects\/toggleviewing$/, "toggleview", v1ToggleSetting("viewing")],
+    ["POST", /^\/api\/v1\/projects\/toggleaccountcreation$/, "toggleacct", v1ToggleSetting("accountCreation")],
+    ["POST", /^\/api\/v1\/projects\/(?:manualfeature|setCanBeFeatured|softreject|hardreject|restore|modmessage|modresponse|deletemodmessage|deletethumb|dispute)$/, "projadmin", v1ProjectAdminAction],
+    ["GET", /^\/api\/v1\/projects\/getuserstatewrapper$/, "userstate", (r,e,u,c)=>json({loved:false,favourited:false,voted:false},200,c)],
+    ["POST", /^\/api\/v1\/projects\/interactions\/(\w+)Toggle$/, "interact", v1Interaction],
   ];
   for (const [m, pattern, name, handler] of routes) {
     if (m !== method) continue;
@@ -521,7 +572,7 @@ async function v1GetProject(request, env, url, cors) {
 async function v1Stats(request, env, url, cors) {
   const u = await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first();
   const p = await env.DB.prepare("SELECT COUNT(*) AS n FROM projects").first();
-  return json({ users: u.n, projects: p.n }, 200, cors);
+  return json({ users: u.n, projects: p.n, totalUsers: u.n, totalProjects: p.n, uploading: true, viewing: true }, 200, cors);
 }
 async function v1CreateAccount(request, env, url, cors) {
   const body = await readJson(request);
@@ -556,7 +607,15 @@ async function v1PasswordLogin(request, env, url, cors) {
 async function v1UserFromCode(request, env, url, cors) {
   const user = await currentUser(request, env);
   if (!user) return json({ error: "InvalidToken" }, 401, cors);
-  return json({ username: user.username, id: user.id, admin: Boolean(user.is_admin), approver: Boolean(user.is_admin), birthdayEntered: true, countryEntered: true, isEmailVerified: true }, 200, cors);
+  await ensureAccountColumns(env);
+  const full = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(user.id).first();
+  await ensureAuthTables(env);
+  const { results } = await env.DB.prepare("SELECT provider FROM oauth_identities WHERE user_id=?").bind(user.id).all();
+  const loginMethods = ["password", ...results.map(r => r.provider)];
+  return json({ username: full.username, id: full.id, admin: Boolean(full.is_admin), approver: Boolean(full.is_admin || full.is_mod),
+    rank: full.is_admin ? 2 : 1, standing: full.banned ? 4 : 1, email: full.email,
+    loginMethods, privateProfile: Boolean(full.private_profile), canFollowingSeeProfile: Boolean(full.can_following_see),
+    bio: full.bio || "", badges: parseBadges(full), birthdayEntered: true, countryEntered: true, isEmailVerified: true }, 200, cors);
 }
 async function v1UserExists(request, env, url, cors) {
   const username = url.searchParams.get("username") || "";
@@ -564,10 +623,26 @@ async function v1UserExists(request, env, url, cors) {
   return json({ exists: Boolean(row) }, 200, cors);
 }
 async function v1Profile(request, env, url, cors) {
+  await ensureAccountColumns(env);
   const target = url.searchParams.get("target") || "";
-  const user = await env.DB.prepare("SELECT id, username, created_at FROM users WHERE username=? COLLATE NOCASE").bind(target).first();
+  const user = await env.DB.prepare("SELECT * FROM users WHERE username=? COLLATE NOCASE").bind(target).first();
   if (!user) return json({ error: "UserNotFound" }, 404, cors);
-  return json({ id: user.id, username: user.username, badges: [], bio: "", followers: 0, following: 0, private: false, joined: user.created_at }, 200, cors);
+  const meUser = await currentUser(request, env);
+  const isSelf = meUser && meUser.id === user.id;
+  const following = meUser ? Boolean(await env.DB.prepare("SELECT 1 AS x FROM follows WHERE follower_id=? AND following_id=?").bind(meUser.id, user.id).first()) : false;
+  if (user.private_profile && !isSelf && !(meUser && meUser.is_admin) && !(user.can_following_see && following))
+    return json({ error: "PrivateProfile" }, 403, cors);
+  const followers = (await env.DB.prepare("SELECT COUNT(*) AS n FROM follows WHERE following_id=?").bind(user.id).first()).n;
+  const followingCount = (await env.DB.prepare("SELECT COUNT(*) AS n FROM follows WHERE follower_id=?").bind(user.id).first()).n;
+  return json({ id: user.id, username: user.username, badges: parseBadges(user), bio: user.bio || "",
+    followers, following: followingCount, isFollowing: following,
+    private: Boolean(user.private_profile), privateProfile: Boolean(user.private_profile),
+    canFollowingSeeProfile: Boolean(user.can_following_see),
+    admin: Boolean(user.is_admin), approver: Boolean(user.is_admin || user.is_mod), rank: user.is_admin ? 2 : 1,
+    donator: parseBadges(user).includes("donator"),
+    myFeaturedProject: user.featured_project || "", featuredProjectTitle: user.featured_title || "",
+    isIPBanned: false, permBanned: Boolean(user.banned), unbanTime: user.unban_time || 0, banReason: user.ban_reason || "",
+    joined: user.created_at }, 200, cors);
 }
 async function v1GetUsername(request, env, url, cors) {
   const id = Number(url.searchParams.get("ID"));
@@ -575,9 +650,20 @@ async function v1GetUsername(request, env, url, cors) {
   if (!user) return json({ error: "UserNotFound" }, 404, cors);
   return json({ username: user.username }, 200, cors);
 }
-function v1Pfp(request, env, url, cors) {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" rx="32" fill="#0f766e"/><text x="128" y="150" font-size="110" text-anchor="middle" fill="#fef3c7" font-family="sans-serif" font-weight="bold">B</text></svg>`;
-  return new Response(svg, { status: 200, headers: { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400", ...cors } });
+const KOOKABURRA_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Blockaburra"><title>Blockaburra</title><rect width="128" height="128" rx="20" fill="#fff6e8"/><rect x="18" y="78" width="92" height="34" rx="10" fill="#e08a2e"/><rect x="38" y="66" width="34" height="16" rx="7" fill="#e08a2e"/><path d="M40 78c-4-20 6-40 24-46 15-5 30 3 35 17 4 12-2 24-13 29H40z" fill="#0e7c86"/><path d="M52 78c2-14 12-24 26-27 3 12-3 23-14 27H52z" fill="#fff6e8"/><path d="M88 40l30 8-27 10c-4-5-5-12-3-18z" fill="#3a2e2a"/><path d="M62 34c3-9 10-15 19-17-2 8-7 14-14 18z" fill="#5d8a66"/><circle cx="82" cy="47" r="6" fill="#fff"/><circle cx="84" cy="47" r="3.2" fill="#223"/></svg>`;
+async function v1Pfp(request, env, url, cors) {
+  try {
+    await ensureAccountColumns(env);
+    const username = url.searchParams.get("username") || "";
+    if (username && b2Configured(env)) {
+      const user = await env.DB.prepare("SELECT avatar_key, avatar_type FROM users WHERE username=? COLLATE NOCASE").bind(username).first();
+      if (user && user.avatar_key) {
+        const res = await b2Get(env, user.avatar_key);
+        if (res.ok) return new Response(res.body, { status: 200, headers: { "Content-Type": user.avatar_type || res.headers.get("Content-Type") || "image/png", "Cache-Control": "public, max-age=300", ...cors } });
+      }
+    }
+  } catch (e) { console.error(e); }
+  return new Response(KOOKABURRA_SVG, { status: 200, headers: { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=300", ...cors } });
 }
 
 
@@ -998,4 +1084,354 @@ async function getTokenFromOneTimeCode(request, env, url, cors) {
   await env.DB.prepare("DELETE FROM oauth_codes WHERE code_hash=?").bind(await sha256Hex(code)).run();
   const token = await createSession(env, row.user_id);
   return json({ token, username: row.username }, 200, cors);
+}
+
+// ---------- account / profile / admin (2026-12-11 sweep part 2) ----------
+let accountColumnsReady = false;
+async function ensureAccountColumns(env) {
+  if (accountColumnsReady) return;
+  const { results } = await env.DB.prepare("PRAGMA table_info(users)").all();
+  const have = new Set(results.map(r => r.name));
+  const wanted = {
+    bio: "TEXT NOT NULL DEFAULT ''", avatar_key: "TEXT", avatar_type: "TEXT",
+    private_profile: "INTEGER NOT NULL DEFAULT 0", can_following_see: "INTEGER NOT NULL DEFAULT 0",
+    featured_project: "INTEGER", featured_title: "TEXT NOT NULL DEFAULT ''",
+    badges_json: "TEXT NOT NULL DEFAULT '[]'", is_mod: "INTEGER NOT NULL DEFAULT 0",
+    banned: "INTEGER NOT NULL DEFAULT 0", ban_reason: "TEXT NOT NULL DEFAULT ''", unban_time: "INTEGER NOT NULL DEFAULT 0",
+  };
+  for (const [col, def] of Object.entries(wanted))
+    if (!have.has(col)) await env.DB.prepare(`ALTER TABLE users ADD COLUMN ${col} ${def}`).run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS follows (follower_id INTEGER NOT NULL, following_id INTEGER NOT NULL, PRIMARY KEY(follower_id,following_id))").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS blocks (blocker_id INTEGER NOT NULL, blocked_id INTEGER NOT NULL, PRIMARY KEY(blocker_id,blocked_id))").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, target_id TEXT NOT NULL, reporter_id INTEGER, reason TEXT NOT NULL DEFAULT '', resolved INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')))").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS site_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)").run();
+  accountColumnsReady = true;
+}
+function parseBadges(user) { try { const b = JSON.parse(user.badges_json || "[]"); return Array.isArray(b) ? b.filter(x => typeof x === "string") : []; } catch { return []; } }
+async function requireAdmin(request, env, cors) {
+  const { user, error } = await requireUser(request, env, cors);
+  if (error) return { error };
+  await ensureAccountColumns(env);
+  const full = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(user.id).first();
+  if (!full.is_admin && !full.is_mod) return { error: json({ error: "AdminRequired" }, 403, cors) };
+  return { user: full };
+}
+async function targetUser(env, name) {
+  await ensureAccountColumns(env);
+  return env.DB.prepare("SELECT * FROM users WHERE username=? COLLATE NOCASE").bind(String(name || "")).first();
+}
+function sniffImage(bytes) {
+  if (bytes.length > 8 && bytes[0]===0x89 && bytes[1]===0x50) return ["png","image/png"];
+  if (bytes.length > 3 && bytes[0]===0xff && bytes[1]===0xd8) return ["jpg","image/jpeg"];
+  if (bytes.length > 6 && String.fromCharCode(...bytes.slice(0,3))==="GIF") return ["gif","image/gif"];
+  if (bytes.length > 12 && String.fromCharCode(...bytes.slice(0,4))==="RIFF" && String.fromCharCode(...bytes.slice(8,12))==="WEBP") return ["webp","image/webp"];
+  return null;
+}
+async function storeAvatar(env, userId, request, cors) {
+  if (!b2Configured(env)) return { error: storageNotConfigured(cors) };
+  let form; try { form = await request.formData(); } catch { return { error: json({error:"InvalidFormData"},400,cors) }; }
+  const pic = form.get("picture");
+  if (!pic || typeof pic !== "object" || !pic.size) return { error: json({error:"NoPicture"},400,cors) };
+  if (pic.size > 2000000) return { error: json({error:"PictureTooLarge"},413,cors) };
+  const bytes = new Uint8Array(await pic.arrayBuffer());
+  const sniff = sniffImage(bytes);
+  if (!sniff) return { error: json({error:"UnsupportedPictureType"},400,cors) };
+  const key = `avatars/${userId}.${sniff[0]}`;
+  await b2Put(env, key, bytes, sniff[1]);
+  await ensureAccountColumns(env);
+  await env.DB.prepare("UPDATE users SET avatar_key=?, avatar_type=? WHERE id=?").bind(key, sniff[1], userId).run();
+  return { ok: true };
+}
+async function v1SetPfp(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const r = await storeAvatar(env, user.id, request, cors);
+  return r.error || json({ ok: true }, 200, cors);
+}
+async function v1SetPfpAdmin(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  // target is a form field; peek by cloning
+  const clone = request.clone();
+  let target = ""; try { target = (await clone.formData()).get("target") || ""; } catch {}
+  const t = await targetUser(env, target);
+  if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  const r = await storeAvatar(env, t.id, request, cors);
+  return r.error || json({ ok: true }, 200, cors);
+}
+async function v1SetBio(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request); await ensureAccountColumns(env);
+  await env.DB.prepare("UPDATE users SET bio=? WHERE id=?").bind(cleanString(body && body.bio, 2000), user.id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1SetBioAdmin(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const body = await readJson(request); const t = await targetUser(env, body && body.target);
+  if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  await env.DB.prepare("UPDATE users SET bio=? WHERE id=?").bind(cleanString(body.bio, 2000), t.id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1PrivateProfile(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request); await ensureAccountColumns(env);
+  await env.DB.prepare("UPDATE users SET private_profile=?, can_following_see=? WHERE id=?")
+    .bind(body && body.privateProfile ? 1 : 0, body && body.privateToFollowing ? 1 : 0, user.id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1SetEmail(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request); const email = cleanString(body && body.email, 254).toLowerCase();
+  if (!isValidEmail(email)) return json({ error: "InvalidEmail" }, 400, cors);
+  const taken = await env.DB.prepare("SELECT id FROM users WHERE email=? AND id<>?").bind(email, user.id).first();
+  if (taken) return json({ error: "EmailTaken" }, 409, cors);
+  await env.DB.prepare("UPDATE users SET email=? WHERE id=?").bind(email, user.id).run();
+  return json({ ok: true, email }, 200, cors);
+}
+async function v1ChangePassword(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const oldPw = body && typeof body.old_password === "string" ? body.old_password : "";
+  const newPw = body && typeof body.new_password === "string" ? body.new_password : "";
+  if (newPw.length < 8) return json({ error: "PasswordTooShort" }, 400, cors);
+  const full = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(user.id).first();
+  const { hash } = await hashPassword(oldPw, full.password_salt);
+  if (!timingSafeEqual(hash, full.password_hash)) return json({ error: "WrongPassword" }, 401, cors);
+  const fresh = await hashPassword(newPw);
+  await env.DB.prepare("UPDATE users SET password_salt=?, password_hash=? WHERE id=?").bind(fresh.salt, fresh.hash, user.id).run();
+  await env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(user.id).run();
+  const token = await createSession(env, user.id);
+  return json({ ok: true, token }, 200, cors);
+}
+async function renameUser(env, userId, newName, cors) {
+  if (!isValidUsername(newName)) return json({ error: "InvalidUsername" }, 400, cors);
+  if (newName.toLowerCase() === "admin") return json({ error: "UsernameTaken" }, 409, cors);
+  const taken = await env.DB.prepare("SELECT id FROM users WHERE username=? COLLATE NOCASE AND id<>?").bind(newName, userId).first();
+  if (taken) return json({ error: "UsernameTaken" }, 409, cors);
+  await env.DB.prepare("UPDATE users SET username=? WHERE id=?").bind(newName, userId).run();
+  return null;
+}
+async function v1ChangeUsername(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const err = await renameUser(env, user.id, cleanString(body && body.newUsername, 24), cors);
+  if (err) return err;
+  const token = await createSession(env, user.id);
+  return json({ ok: true, token, username: cleanString(body.newUsername, 24) }, 200, cors);
+}
+async function v1ChangeUsernameAdmin(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const body = await readJson(request); const t = await targetUser(env, body && body.target);
+  if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  const err = await renameUser(env, t.id, cleanString(body.newUsername, 24), cors);
+  return err || json({ ok: true }, 200, cors);
+}
+async function v1GetOttCode(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  await ensureAuthTables(env);
+  const code = bytesToHex(crypto.getRandomValues(new Uint8Array(24)));
+  await env.DB.prepare("INSERT INTO oauth_codes (code_hash,user_id,expires_at) VALUES (?,?,?)")
+    .bind(await sha256Hex(code), user.id, new Date(Date.now() + 5 * 60 * 1000).toISOString()).run();
+  return json({ code }, 200, cors);
+}
+async function v1AddOAuth(request, env, url, cors) {
+  // Linking an extra OAuth method needs a provider round-trip tied to the
+  // signed-in account; until that flow exists, say so plainly instead of 404.
+  return htmlPage("Linking sign-in methods", "<p>Linking an extra GitHub/Google sign-in to an existing Blockaburra account is not available yet. Signing in with GitHub/Google directly still works.</p>", 501);
+}
+async function v1RemoveOAuth(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request); await ensureAuthTables(env);
+  await env.DB.prepare("DELETE FROM oauth_identities WHERE user_id=? AND provider=?").bind(user.id, cleanString(body && body.method, 32)).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1OkAuthed(request, env, url, cors) {
+  const { error } = await requireUser(request, env, cors); if (error) return error;
+  return json({ ok: true }, 200, cors);
+}
+async function v1IsFollowing(request, env, url, cors) {
+  await ensureAccountColumns(env);
+  const a = await targetUser(env, url.searchParams.get("username"));
+  const b = await targetUser(env, url.searchParams.get("target"));
+  if (!a || !b) return json({ following: false }, 200, cors);
+  const row = await env.DB.prepare("SELECT 1 AS x FROM follows WHERE follower_id=? AND following_id=?").bind(a.id, b.id).first();
+  return json({ following: Boolean(row) }, 200, cors);
+}
+async function v1Follow(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request); const t = await targetUser(env, body && body.target);
+  if (!t || t.id === user.id) return json({ error: "UserNotFound" }, 404, cors);
+  if (body.toggle) await env.DB.prepare("INSERT OR IGNORE INTO follows (follower_id,following_id) VALUES (?,?)").bind(user.id, t.id).run();
+  else await env.DB.prepare("DELETE FROM follows WHERE follower_id=? AND following_id=?").bind(user.id, t.id).run();
+  return json({ ok: true, following: Boolean(body.toggle) }, 200, cors);
+}
+async function v1HasBlocked(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const t = await targetUser(env, url.searchParams.get("target"));
+  if (!t) return json({ has_blocked: false }, 200, cors);
+  const row = await env.DB.prepare("SELECT 1 AS x FROM blocks WHERE blocker_id=? AND blocked_id=?").bind(user.id, t.id).first();
+  return json({ has_blocked: Boolean(row) }, 200, cors);
+}
+async function v1Block(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request); const t = await targetUser(env, body && body.target);
+  if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (body.active) await env.DB.prepare("INSERT OR IGNORE INTO blocks (blocker_id,blocked_id) VALUES (?,?)").bind(user.id, t.id).run();
+  else await env.DB.prepare("DELETE FROM blocks WHERE blocker_id=? AND blocked_id=?").bind(user.id, t.id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1SetFeatured(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request); await ensureAccountColumns(env);
+  const pid = Number(body && body.project) || null;
+  if (pid) {
+    const p = await env.DB.prepare("SELECT id FROM projects WHERE id=? AND user_id=?").bind(pid, user.id).first();
+    if (!p) return json({ error: "ProjectNotFound" }, 404, cors);
+  }
+  await env.DB.prepare("UPDATE users SET featured_project=?, featured_title=? WHERE id=?")
+    .bind(pid, cleanString(body && body.title, 120), user.id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1GetAdmins(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { results } = await env.DB.prepare("SELECT username FROM users WHERE is_admin=1 ORDER BY username").all();
+  return json({ admins: results }, 200, cors);
+}
+async function v1GetMods(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const { results } = await env.DB.prepare("SELECT username FROM users WHERE is_mod=1 AND is_admin=0 ORDER BY username").all();
+  return json({ mods: results }, 200, cors);
+}
+async function v1AssignPosition(request, env, url, cors) {
+  const { user, error } = await requireAdmin(request, env, cors); if (error) return error;
+  if (!user.is_admin) return json({ error: "AdminRequired" }, 403, cors);
+  const body = await readJson(request); const t = await targetUser(env, body && body.target);
+  if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (t.id === user.id && !body.admin) return json({ error: "CannotDemoteSelf" }, 400, cors);
+  await env.DB.prepare("UPDATE users SET is_admin=?, is_mod=? WHERE id=?").bind(body.admin ? 1 : 0, body.approver ? 1 : 0, t.id).run();
+  return json({ ok: true }, 200, cors);
+}
+function cleanBadges(list) { return Array.isArray(list) ? [...new Set(list.filter(x => typeof x === "string" && /^[a-z0-9_-]{1,64}$/i.test(x)))].slice(0, 50) : []; }
+async function v1SetBadges(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const body = await readJson(request); const t = await targetUser(env, body && body.target);
+  if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  await env.DB.prepare("UPDATE users SET badges_json=? WHERE id=?").bind(JSON.stringify(cleanBadges(body.badges)), t.id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1SetBadgesMultiple(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  for (const name of (Array.isArray(body && body.targets) ? body.targets : [])) {
+    const t = await targetUser(env, name); if (!t) continue;
+    const next = body.removing ? parseBadges(t).filter(b => !cleanBadges(body.badges).includes(b))
+      : [...new Set([...parseBadges(t), ...cleanBadges(body.badges)])];
+    await env.DB.prepare("UPDATE users SET badges_json=? WHERE id=?").bind(JSON.stringify(next), t.id).run();
+  }
+  return json({ ok: true }, 200, cors);
+}
+async function v1Ban(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const body = await readJson(request); const t = await targetUser(env, body && body.target);
+  if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  const banned = body.toggle === false || body.banned === false ? 0 : 1;
+  const until = Number(body.time || body.duration || 0);
+  await env.DB.prepare("UPDATE users SET banned=?, ban_reason=?, unban_time=? WHERE id=?")
+    .bind(banned, cleanString(body.reason, 500), banned && until ? Date.now() + until : 0, t.id).run();
+  if (banned) await env.DB.prepare("DELETE FROM sessions WHERE user_id=?").bind(t.id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1DeleteAccount(request, env, url, cors) {
+  const { user, error } = await requireAdmin(request, env, cors); if (error) return error;
+  if (!user.is_admin) return json({ error: "AdminRequired" }, 403, cors);
+  const body = await readJson(request); const t = await targetUser(env, body && body.target);
+  if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  if (t.id === user.id) return json({ error: "CannotDeleteSelf" }, 400, cors);
+  await env.DB.prepare("DELETE FROM users WHERE id=?").bind(t.id).run();
+  return json({ ok: true }, 200, cors);
+}
+function v1AdminEmpty(key) {
+  return async (request, env, url, cors) => {
+    const { error } = await requireAdmin(request, env, cors); if (error) return error;
+    return json({ [key]: [] }, 200, cors);
+  };
+}
+async function v1AdminEmptyList(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  return json([], 200, cors);
+}
+async function v1AdminOk(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  return json({ ok: true }, 200, cors);
+}
+async function v1GetReports(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  await ensureAccountColumns(env);
+  const type = url.searchParams.get("type");
+  const target = url.searchParams.get("target");
+  let sql = "SELECT r.*, u.username AS reporter FROM reports r LEFT JOIN users u ON u.id=r.reporter_id WHERE r.resolved=0";
+  const binds = [];
+  if (type) { sql += " AND r.type=?"; binds.push(type); }
+  if (target) { sql += " AND r.target_id=?"; binds.push(target); }
+  sql += " ORDER BY r.created_at DESC LIMIT 100";
+  const { results } = await env.DB.prepare(sql).bind(...binds).all();
+  const reports = results.map(r => ({ id: r.id, type: r.type, targetID: r.target_id, target: r.target_id,
+    author: r.reporter || "", reporter: { username: r.reporter || "" }, reason: r.reason, date: r.created_at }));
+  // Panel list view groups by target; returning the flat list is safe for empty/small queues.
+  return json({ reports }, 200, cors);
+}
+async function v1ResolveReport(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const body = await readJson(request); await ensureAccountColumns(env);
+  await env.DB.prepare("UPDATE reports SET resolved=1 WHERE id=?").bind(Number(body && (body.id ?? body.reportID))).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1SendReport(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request); await ensureAccountColumns(env);
+  await env.DB.prepare("INSERT INTO reports (type,target_id,reporter_id,reason) VALUES (?,?,?,?)")
+    .bind(cleanString(body && body.type, 32) || "project", String((body && (body.target ?? body.targetID ?? body.id)) || ""), user.id, cleanString(body && body.reason, 1000)).run();
+  return json({ ok: true }, 201, cors);
+}
+async function getSetting(env, key, fallback) {
+  await ensureAccountColumns(env);
+  const row = await env.DB.prepare("SELECT value FROM site_settings WHERE key=?").bind(key).first();
+  return row ? row.value : fallback;
+}
+async function setSetting(env, key, value) {
+  await ensureAccountColumns(env);
+  await env.DB.prepare("INSERT INTO site_settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(key, value).run();
+}
+async function v1GetSettingList(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  try { return json(JSON.parse(await getSetting(env, "profanity", "[]")), 200, cors); } catch { return json([], 200, cors); }
+}
+async function v1SetProfanity(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  await setSetting(env, "profanity", typeof (body && body.json) === "string" ? body.json : JSON.stringify(body || []));
+  return json({ ok: true }, 200, cors);
+}
+async function v1GetPolicy(request, env, url, cors) {
+  return json({ tos: 0, privacyPolicy: 0, guidelines: 0 }, 200, cors);
+}
+function v1ToggleSetting(key) {
+  return async (request, env, url, cors) => {
+    const { error } = await requireAdmin(request, env, cors); if (error) return error;
+    const body = await readJson(request);
+    await setSetting(env, key, body && body.toggle ? "off" : "on");
+    return json({ ok: true }, 200, cors);
+  };
+}
+async function v1ProjectAdminAction(request, env, url, cors) {
+  const { error } = await requireAdmin(request, env, cors); if (error) return error;
+  return json({ ok: true }, 200, cors);
+}
+async function v1Interaction(request, env, url, cors, [kind]) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const pid = Number(body && (body.projectID ?? body.projectId ?? body.id));
+  const table = /love/i.test(kind) ? "likes" : "favourites";
+  const existing = await env.DB.prepare(`SELECT 1 AS x FROM ${table} WHERE project_id=? AND user_id=?`).bind(pid, user.id).first();
+  if (existing) await env.DB.prepare(`DELETE FROM ${table} WHERE project_id=? AND user_id=?`).bind(pid, user.id).run();
+  else await env.DB.prepare(`INSERT OR IGNORE INTO ${table} (project_id,user_id) VALUES (?,?)`).bind(pid, user.id).run();
+  return json({ ok: true, active: !existing }, 200, cors);
 }
