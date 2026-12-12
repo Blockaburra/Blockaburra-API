@@ -91,7 +91,7 @@ function matchRoute(method, path) {
     ["GET", /^\/api\/v1\/users\/getusername$/, "v1username", v1GetUsername],
     ["GET", /^\/api\/v1\/users\/getpfp$/, "v1pfp", v1Pfp],
     ["GET", /^\/api\/v1\/users\/getMyFeed$/, "v1feed", v1MyFeed],
-    ["GET", /^\/api\/v1\/users\/getmessages$/, "v1msgs", (r,e,u,c)=>json({messages:[]},200,c)],
+    ["GET", /^\/api\/v1\/users\/getmessages$/, "v1msgs", v1GetMessages],
     ["POST", /^\/api\/v1\/users\/setpfp$/, "setpfp", v1SetPfp],
     ["POST", /^\/api\/v1\/users\/setpfpadmin$/, "setpfpadmin", v1SetPfpAdmin],
     ["POST", /^\/api\/v1\/users\/setBio$/, "setbio", v1SetBio],
@@ -104,11 +104,20 @@ function matchRoute(method, path) {
     ["GET", /^\/api\/v1\/users\/getottcode$/, "getott", v1GetOttCode],
     ["GET", /^\/api\/v1\/users\/addoauthmethod$/, "addoauth", v1AddOAuth],
     ["POST", /^\/api\/v1\/users\/removeoauthmethod$/, "removeoauth", v1RemoveOAuth],
-    ["GET", /^\/api\/v1\/users\/getmessagecount$/, "msgcount", (r,e,u,c)=>json({count:0},200,c)],
-    ["GET", /^\/api\/v1\/users\/getunreadmessagecount$/, "unread", (r,e,u,c)=>json({count:0},200,c)],
-    ["GET", /^\/api\/v1\/users\/getmessagethread$/, "thread", (r,e,u,c)=>json({thread:[]},200,c)],
-    ["POST", /^\/api\/v1\/users\/markMessageAsRead$/, "markread", v1OkAuthed],
-    ["POST", /^\/api\/v1\/users\/markAllMessagesAsRead$/, "markall", v1OkAuthed],
+    ["GET", /^\/api\/v1\/users\/getmessagecount$/, "msgcount", v1MessageCount],
+    ["GET", /^\/api\/v1\/users\/getunreadmessagecount$/, "unread", v1UnreadMessageCount],
+    ["GET", /^\/api\/v1\/users\/getmessagethread$/, "thread", v1GetMessageThread],
+    ["POST", /^\/api\/v1\/users\/markMessageAsRead$/, "markread", v1MarkMessageRead],
+    ["POST", /^\/api\/v1\/users\/markAllMessagesAsRead$/, "markall", v1MarkAllMessagesRead],
+    // Support messaging (user <-> staff only; no regular-user DMs) + badges
+    ["GET", /^\/api\/v1\/support\/threads$/, "supportlist", v1SupportList],
+    ["POST", /^\/api\/v1\/support\/threads$/, "supportcreate", v1SupportCreate],
+    ["GET", /^\/api\/v1\/support\/thread$/, "supportget", v1SupportGet],
+    ["POST", /^\/api\/v1\/support\/reply$/, "supportreply", v1SupportReply],
+    ["POST", /^\/api\/v1\/support\/status$/, "supportstatus", v1SupportStatus],
+    ["POST", /^\/api\/v1\/support\/start-for-user$/, "supportforuser", v1SupportStartForUser],
+    ["POST", /^\/api\/v1\/admin\/badges\/evaluate-all$/, "badgeevalall", v1EvaluateAllBadges],
+    ["POST", /^\/api\/v1\/users\/evaluatebadges$/, "badgeevalme", v1EvaluateMyBadges],
     ["GET", /^\/api\/v1\/users\/isfollowing$/, "isfollow", v1IsFollowing],
     ["POST", /^\/api\/v1\/users\/follow$/, "follow", v1Follow],
     ["GET", /^\/api\/v1\/users\/hasblocked$/, "hasblocked", v1HasBlocked],
@@ -123,7 +132,7 @@ function matchRoute(method, path) {
     ["POST", /^\/api\/v1\/users\/setbadgesmultiple$/, "setbadgesmulti", v1SetBadgesMultiple],
     ["POST", /^\/api\/v1\/users\/ban$/, "ban", v1Ban],
     ["POST", /^\/api\/v1\/users\/deleteaccount$/, "deleteacct", v1DeleteAccount],
-    ["GET", /^\/api\/v1\/users\/getdisputes$/, "disputes", v1AdminEmpty("disputes", "view_reports")],
+    ["GET", /^\/api\/v1\/users\/getdisputes$/, "disputes", v1GetDisputes],
     ["GET", /^\/api\/v1\/users\/getAllIPs$/, "allips", v1AdminEmptyList],
     ["GET", /^\/api\/v1\/users\/getAllAccountsWithIP$/, "allaccts", v1AdminEmptyList],
     ["GET", /^\/api\/v1\/users\/getAlts$/, "alts", v1AdminEmptyList],
@@ -840,6 +849,8 @@ async function v1UserFromCode(request, env, url, cors) {
   if (!user) return json({ error: "InvalidToken" }, 401, cors);
   await ensureAccountColumns(env);
   const full = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(user.id).first();
+  await maybeAutoPromote(env, full); // New Chick -> Kookaburra once eligible
+  await evaluateBadges(env, full.id).catch(() => {});
   await ensureAuthTables(env);
   const { results } = await env.DB.prepare("SELECT provider FROM oauth_identities WHERE user_id=?").bind(user.id).all();
   const loginMethods = ["password", ...results.map(r => r.provider).filter(p => p !== "scratch")];
@@ -848,7 +859,7 @@ async function v1UserFromCode(request, env, url, cors) {
     isAdmin: isOwner(full) || Boolean(full.is_admin), isMod: Boolean(full.is_mod), role: roleOf(full), ...ownerFields(full),
     permissions, panelAccess: permissions.length > 0,
     mustChangePassword: isOwner(full) ? false : Boolean(full.must_change_password),
-    ...rankFields(full), standing: !isOwner(full) && full.banned ? 4 : 1, email: full.email,
+    ...rankFields(full), ...standingFields(full), email: full.email,
     loginMethods, privateProfile: Boolean(full.private_profile), canFollowingSeeProfile: Boolean(full.can_following_see),
     bio: full.bio || "", badges: parseBadges(full), ...avatarFields(full), birthdayEntered: true, countryEntered: true, isEmailVerified: true }, 200, cors);
 }
@@ -862,6 +873,10 @@ async function v1Profile(request, env, url, cors) {
   const target = url.searchParams.get("target") || "";
   const user = await env.DB.prepare("SELECT * FROM users WHERE username=? COLLATE NOCASE").bind(target).first();
   if (!user) return json({ error: "UserNotFound" }, 404, cors);
+  await maybeAutoPromote(env, user);
+  await evaluateBadges(env, user.id).catch(() => {});
+  const freshBadges = await env.DB.prepare("SELECT badges_json FROM users WHERE id=?").bind(user.id).first();
+  if (freshBadges) user.badges_json = freshBadges.badges_json;
   const meUser = await currentUser(request, env);
   const isSelf = meUser && meUser.id === user.id;
   const following = meUser ? Boolean(await env.DB.prepare("SELECT 1 AS x FROM follows WHERE follower_id=? AND following_id=?").bind(meUser.id, user.id).first()) : false;
@@ -1799,6 +1814,7 @@ async function v1Follow(request, env, url, cors) {
   if (!t || t.id === user.id) return json({ error: "UserNotFound" }, 404, cors);
   if (body.toggle) await env.DB.prepare("INSERT OR IGNORE INTO follows (follower_id,following_id) VALUES (?,?)").bind(user.id, t.id).run();
   else await env.DB.prepare("DELETE FROM follows WHERE follower_id=? AND following_id=?").bind(user.id, t.id).run();
+  if (body.toggle) await evaluateBadges(env, t.id).catch(() => {});
   return json({ ok: true, following: Boolean(body.toggle) }, 200, cors);
 }
 async function v1HasBlocked(request, env, url, cors) {
@@ -2046,6 +2062,12 @@ function v1ToggleSetting(key) {
 }
 async function v1ProjectAdminAction(request, env, url, cors) {
   const actionName = url.pathname.split("/").pop();
+  // Moderator-message actions are about a USER, not a project. They used to
+  // fall through to the project lookup below, so the panel Messages tab
+  // (username + message + Send) always failed with "ProjectNotFound".
+  // Route them to the support-thread system instead.
+  if (["modmessage", "modresponse", "deletemodmessage", "dispute"].includes(actionName))
+    return v1LegacyModMessage(request, env, url, cors, actionName);
   const needed = ["manualfeature", "setCanBeFeatured"].includes(actionName) ? "feature_projects" : "delete_projects";
   const { user, error } = await requirePermission(request, env, cors, needed); if (error) return error;
   await ensureProjectColumns(env);
@@ -2058,6 +2080,12 @@ async function v1ProjectAdminAction(request, env, url, cors) {
   if (action === "manualfeature") {
     if (value && !p.can_be_featured) return json({ error: "CannotBeFeatured" }, 400, cors);
     await env.DB.prepare("UPDATE projects SET featured=? WHERE id=?").bind(value === false ? 0 : 1, id).run();
+    if (value !== false) {
+      await evaluateBadges(env, p.user_id).catch(() => {});
+      const studios = await env.DB.prepare("SELECT studio_id FROM studio_projects WHERE project_id=?").bind(id).all();
+      for (const st of studios.results) await evaluateStudioMemberBadges(env, st.studio_id).catch(() => {});
+      await notifyUser(env, p.user_id, "projectFeatured", { project: { id: p.id, title: p.title || "" } }).catch(() => {});
+    }
   } else if (action === "setCanBeFeatured") {
     await env.DB.prepare("UPDATE projects SET can_be_featured=?, featured=CASE WHEN ? THEN featured ELSE 0 END WHERE id=?")
       .bind(value === false ? 0 : 1, value === false ? 0 : 1, id).run();
@@ -2071,8 +2099,6 @@ async function v1ProjectAdminAction(request, env, url, cors) {
     if (p.thumbnail_key) await b2Delete(env, p.thumbnail_key);
     await env.DB.prepare("UPDATE projects SET thumbnail_key=NULL WHERE id=?").bind(id).run();
   }
-  // modmessage/modresponse/deletemodmessage/dispute: accepted, no stored
-  // message system yet (reports queue is the moderation channel).
   await audit(env, user, `project_${action}`, "project", id, p.title || "");
   return json({ ok: true }, 200, cors);
 }
@@ -2119,9 +2145,411 @@ async function v1Interaction(request, env, url, cors, [kind]) {
   const desired = body && typeof body.toggle === "boolean" ? body.toggle : !existing;
   if (desired && !existing) await env.DB.prepare(`INSERT OR IGNORE INTO ${table} (project_id,user_id) VALUES (?,?)`).bind(pid, user.id).run();
   if (!desired && existing) await env.DB.prepare(`DELETE FROM ${table} WHERE project_id=? AND user_id=?`).bind(pid, user.id).run();
+  if (desired && (table === "likes" || table === "votes")) {
+    const owner = await env.DB.prepare("SELECT user_id FROM projects WHERE id=?").bind(pid).first();
+    if (owner) await evaluateBadges(env, owner.user_id).catch(() => {});
+  }
   return json({ ok: true, active: desired, kind: String(kind).toLowerCase(), ...(await interactionCounts(env, pid)) }, 200, cors);
 }
 
+
+// ---------- standing, auto-promotion, automatic badges, support ----------
+// Standing is about PUNISHMENTS, not rank. Rank (New Chick / Kookaburra /
+// Guard / King Kookaburra) says what someone can do; standing says whether
+// a moderator has restricted the account:
+//   1 = Full access (no punishments)   2 = Limited (reserved; no current
+//   feature sets it)   3 = Temporarily suspended   4 = Suspended/banned.
+// The owner is always standing 1. (The Settings page used to add 1 to this
+// value, so every good account - including the owner - wrongly showed
+// "Limited: does not have access to certain website features".)
+function standingFields(user) {
+  let standing = 1, label = "Full Access";
+  if (user && !isOwner(user) && user.banned) {
+    if (user.unban_time && user.unban_time > Date.now()) { standing = 3; label = "Temporarily Suspended"; }
+    else { standing = 4; label = "Suspended"; }
+  }
+  const explanations = {
+    1: "Your account is in good standing: no punishments, and nothing is restricted. Your rank (shown on your profile) is separate - it says what you can do, not whether you are in trouble.",
+    2: "A moderator has limited some features on your account. Message the team from Settings if you think this is a mistake.",
+    3: "Your account is temporarily suspended by a moderator. It will be reinstated automatically when the suspension ends.",
+    4: "Your account has been suspended by a moderator. Message the team from Settings to appeal.",
+  };
+  return { standing, standingLabel: label, standingExplanation: explanations[standing],
+    unbanTime: standing === 3 ? user.unban_time : 0,
+    banReason: standing >= 3 ? (user.ban_reason || "") : "" };
+}
+// New Chick auto-promotes to Kookaburra as soon as the rank-up criteria are
+// met (shared a project, or account is a day old). Checked on sign-in info
+// and profile load; the manual Rank up button still works too.
+async function maybeAutoPromote(env, user) {
+  try {
+    if (!user || rankOfUser(user).id !== "new") return false;
+    if (!(await canRankUp(env, user))) return false;
+    await env.DB.prepare("UPDATE users SET rank_level=1 WHERE id=? AND rank_level=0").bind(user.id).run();
+    user.rank_level = 1;
+    await notifyUser(env, user.id, "custom", { text: "You ranked up to Kookaburra (Regular user)! You now have full member access." }).catch(() => {});
+    return true;
+  } catch { return false; }
+}
+
+let supportTablesReady = false;
+async function ensureSupportTables(env) {
+  if (supportTablesReady) return;
+  await ensureAccountColumns(env);
+  await ensurePart3Tables(env);
+  const stmts = [
+    `CREATE TABLE IF NOT EXISTS support_threads (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+      subject TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open',
+      created_by_staff INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+    `CREATE TABLE IF NOT EXISTS support_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id INTEGER NOT NULL,
+      sender_id INTEGER NOT NULL, is_staff INTEGER NOT NULL DEFAULT 0,
+      body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+    `CREATE TABLE IF NOT EXISTS user_notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+      type TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}',
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+    "CREATE INDEX IF NOT EXISTS idx_support_threads_user ON support_threads(user_id, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_support_messages_thread ON support_messages(thread_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_notifications_user ON user_notifications(user_id, is_read, id DESC)",
+  ];
+  for (const q of stmts) await env.DB.prepare(q).run();
+  supportTablesReady = true;
+}
+async function notifyUser(env, userId, type, payload) {
+  await ensureSupportTables(env);
+  await env.DB.prepare("INSERT INTO user_notifications (user_id,type,payload_json) VALUES (?,?,?)")
+    .bind(userId, type, JSON.stringify(payload || {})).run();
+}
+async function notifyStaff(env, type, payload, exceptUserId) {
+  await ensureSupportTables(env);
+  const { results } = await env.DB.prepare(
+    "SELECT id FROM users WHERE id=1 OR is_admin=1 OR is_mod=1").all();
+  for (const r of results) if (r.id !== exceptUserId) await notifyUser(env, r.id, type, payload);
+}
+// Automatic achievement badges. Awarded once, never auto-revoked (staff can
+// still remove manually in the panel). Ids/labels match Home badges.js:
+//   studiofeatured part of a studio with a featured project
+//   featured       Featured Creator (own project featured)
+//   modfrontpaged  Featured by a Moderator (staff featured own project;
+//                  only staff can feature, so this is awarded together
+//                  with `featured` when a project is featured)
+//   multifeature   2+ featured projects
+//   studio         runs a studio with 20+ members
+//   votes / likes  50+ across own projects    followers  50+ followers
+async function evaluateBadges(env, userId) {
+  await ensureSupportTables(env);
+  const user = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(userId).first();
+  if (!user) return [];
+  const one = async (sql, ...binds) => (await env.DB.prepare(sql).bind(...binds).first()).n;
+  const featuredProjects = await one("SELECT COUNT(*) AS n FROM projects WHERE user_id=? AND featured=1 AND rejected=0", userId);
+  const earned = [];
+  if (featuredProjects >= 1) earned.push("featured", "modfrontpaged");
+  if (featuredProjects >= 2) earned.push("multifeature");
+  const inFeaturedStudio = await one(`SELECT COUNT(*) AS n FROM studio_members m
+    JOIN studio_projects sp ON sp.studio_id=m.studio_id
+    JOIN projects p ON p.id=sp.project_id AND p.featured=1 AND p.rejected=0
+    WHERE m.user_id=?`, userId);
+  const ownsFeaturedStudio = await one(`SELECT COUNT(*) AS n FROM studios s
+    JOIN studio_projects sp ON sp.studio_id=s.id
+    JOIN projects p ON p.id=sp.project_id AND p.featured=1 AND p.rejected=0
+    WHERE s.owner_id=?`, userId);
+  if (inFeaturedStudio > 0 || ownsFeaturedStudio > 0) earned.push("studiofeatured");
+  const bigStudio = await one(`SELECT COUNT(*) AS n FROM studios s
+    WHERE s.owner_id=? AND (SELECT COUNT(*) FROM studio_members m WHERE m.studio_id=s.id) >= 20`, userId);
+  if (bigStudio > 0) earned.push("studio");
+  const votes = await one("SELECT COUNT(*) AS n FROM votes v JOIN projects p ON p.id=v.project_id WHERE p.user_id=?", userId);
+  if (votes >= 50) earned.push("votes");
+  const likes = await one("SELECT COUNT(*) AS n FROM likes l JOIN projects p ON p.id=l.project_id WHERE p.user_id=?", userId);
+  if (likes >= 50) earned.push("likes");
+  const followers = await one("SELECT COUNT(*) AS n FROM follows WHERE following_id=?", userId);
+  if (followers >= 50) earned.push("followers");
+  const current = parseBadges(user);
+  const fresh = earned.filter(b => VALID_BADGES.has(b) && !current.includes(b));
+  if (!fresh.length) return [];
+  const next = [...current, ...fresh];
+  await env.DB.prepare("UPDATE users SET badges_json=? WHERE id=?").bind(JSON.stringify(next), userId).run();
+  for (const badge of fresh) await notifyUser(env, userId, "newBadge", { badge }).catch(() => {});
+  return fresh;
+}
+async function evaluateStudioMemberBadges(env, studioId) {
+  const { results } = await env.DB.prepare(
+    "SELECT user_id FROM studio_members WHERE studio_id=? UNION SELECT owner_id FROM studios WHERE id=?")
+    .bind(studioId, studioId).all();
+  for (const r of results) await evaluateBadges(env, r.user_id).catch(() => {});
+}
+async function v1EvaluateMyBadges(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const awarded = await evaluateBadges(env, user.id);
+  const full = await env.DB.prepare("SELECT badges_json FROM users WHERE id=?").bind(user.id).first();
+  return json({ ok: true, awarded, badges: parseBadges(full || {}) }, 200, cors);
+}
+async function v1EvaluateAllBadges(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, "manage_badges"); if (error) return error;
+  const { results } = await env.DB.prepare("SELECT id, username FROM users ORDER BY id").all();
+  const report = [];
+  for (const u of results) {
+    const awarded = await evaluateBadges(env, u.id).catch(() => []);
+    if (awarded.length) report.push({ username: u.username, awarded });
+  }
+  await audit(env, user, "evaluate_all_badges", "badges", "", JSON.stringify(report).slice(0, 500));
+  return json({ ok: true, evaluated: results.length, report }, 200, cors);
+}
+
+// ----- inbox / notifications (Messages tab) -----
+async function v1GetMessages(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  await ensureSupportTables(env);
+  const page = Math.max(0, Number(url.searchParams.get("page")) || 0);
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM user_notifications WHERE user_id=? ORDER BY id DESC LIMIT 20 OFFSET ?")
+    .bind(user.id, page * 20).all();
+  const messages = results.map(r => {
+    let payload = {}; try { payload = JSON.parse(r.payload_json || "{}"); } catch {}
+    return { id: String(r.id), read: Boolean(r.is_read), created_at: r.created_at,
+      message: { type: r.type, ...payload } };
+  });
+  return json({ messages }, 200, cors);
+}
+async function v1MessageCount(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  await ensureSupportTables(env);
+  const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM user_notifications WHERE user_id=?").bind(user.id).first();
+  return json({ count: r.n }, 200, cors);
+}
+async function v1UnreadMessageCount(request, env, url, cors) {
+  const user = await currentUser(request, env);
+  if (!user || user.access_project_id) return json({ count: 0 }, 200, cors);
+  await ensureSupportTables(env);
+  const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM user_notifications WHERE user_id=? AND is_read=0").bind(user.id).first();
+  return json({ count: r.n }, 200, cors);
+}
+async function v1MarkMessageRead(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  await ensureSupportTables(env);
+  await env.DB.prepare("UPDATE user_notifications SET is_read=1 WHERE id=? AND user_id=?")
+    .bind(Number(body && (body.messageID ?? body.id)), user.id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1MarkAllMessagesRead(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  await ensureSupportTables(env);
+  await env.DB.prepare("UPDATE user_notifications SET is_read=1 WHERE user_id=?").bind(user.id).run();
+  return json({ ok: true }, 200, cors);
+}
+
+// ----- support threads: user <-> staff only, never user <-> user -----
+async function isSupportStaff(env, user) {
+  return hasPermission(env, user, "view_reports");
+}
+function supportThreadShape(t, lastBody) {
+  return { id: t.id, userId: t.user_id, username: t.username || "", subject: t.subject || "",
+    status: t.status, createdByStaff: Boolean(t.created_by_staff),
+    created_at: t.created_at, updated_at: t.updated_at,
+    messageCount: t.message_count || 0, lastMessage: lastBody || t.last_body || "" };
+}
+async function createSupportThread(env, { userId, subject, body, sender, isStaff }) {
+  await ensureSupportTables(env);
+  const result = await env.DB.prepare(
+    "INSERT INTO support_threads (user_id,subject,status,created_by_staff) VALUES (?,?,?,?)")
+    .bind(userId, cleanString(subject, 120) || "Support conversation", "open", isStaff ? 1 : 0).run();
+  const threadId = result.meta.last_row_id;
+  await env.DB.prepare("INSERT INTO support_messages (thread_id,sender_id,is_staff,body) VALUES (?,?,?,?)")
+    .bind(threadId, sender.id, isStaff ? 1 : 0, body).run();
+  if (isStaff) {
+    await notifyUser(env, userId, "modMessage", { message: body, threadId, subject: cleanString(subject, 120) }).catch(() => {});
+  } else {
+    await notifyStaff(env, "custom", { text: `New support conversation from ${sender.username}: ${body.slice(0, 200)}`, threadId }, sender.id).catch(() => {});
+  }
+  return threadId;
+}
+async function v1SupportCreate(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const limited = await rateLimit(request, env, cors, "support", 10, 3600, String(user.id)); if (limited) return limited;
+  const body = await readJson(request);
+  const text = cleanString(body && (body.message ?? body.body), 4000);
+  if (!text) return json({ error: "MessageRequired", message: "Write a message first." }, 400, cors);
+  const threadId = await createSupportThread(env, { userId: user.id,
+    subject: body && body.subject, body: text, sender: user, isStaff: false });
+  return json({ ok: true, threadId, id: threadId }, 201, cors);
+}
+async function v1SupportStartForUser(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, "view_reports"); if (error) return error;
+  const body = await readJson(request);
+  const t = await targetUser(env, body && body.target);
+  if (!t) return json({ error: "UserNotFound", message: "That username does not exist." }, 404, cors);
+  const text = cleanString(body && (body.message ?? body.body), 4000);
+  if (!text) return json({ error: "MessageRequired", message: "Write a message first." }, 400, cors);
+  const threadId = await createSupportThread(env, { userId: t.id,
+    subject: (body && body.subject) || "Message from the Blockaburra team",
+    body: text, sender: user, isStaff: true });
+  await audit(env, user, "support_message_user", "user", t.username, text.slice(0, 200));
+  return json({ ok: true, threadId, id: threadId }, 201, cors);
+}
+async function v1SupportList(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  await ensureSupportTables(env);
+  const staff = await isSupportStaff(env, user);
+  const all = staff && url.searchParams.get("all") === "1";
+  const sql = `SELECT t.*, u.username,
+      (SELECT COUNT(*) FROM support_messages m WHERE m.thread_id=t.id) AS message_count,
+      (SELECT body FROM support_messages m WHERE m.thread_id=t.id ORDER BY m.id DESC LIMIT 1) AS last_body
+    FROM support_threads t JOIN users u ON u.id=t.user_id
+    ${all ? "" : "WHERE t.user_id=?"} ORDER BY t.updated_at DESC, t.id DESC LIMIT 100`;
+  const stmt = env.DB.prepare(sql);
+  const { results } = all ? await stmt.all() : await stmt.bind(user.id).all();
+  return json({ threads: results.map(t => supportThreadShape(t)), staff: Boolean(staff) }, 200, cors);
+}
+async function loadSupportThread(env, user, threadId) {
+  await ensureSupportTables(env);
+  const t = await env.DB.prepare(
+    "SELECT t.*, u.username FROM support_threads t JOIN users u ON u.id=t.user_id WHERE t.id=?")
+    .bind(threadId).first();
+  if (!t) return null;
+  if (t.user_id !== user.id && !(await isSupportStaff(env, user))) return null;
+  return t;
+}
+async function v1SupportGet(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const t = await loadSupportThread(env, user, Number(url.searchParams.get("id")));
+  if (!t) return json({ error: "ThreadNotFound" }, 404, cors);
+  const { results } = await env.DB.prepare(
+    `SELECT m.*, u.username AS sender_name FROM support_messages m
+     JOIN users u ON u.id=m.sender_id WHERE m.thread_id=? ORDER BY m.id`)
+    .bind(t.id).all();
+  return json({ thread: supportThreadShape(t), messages: results.map(m => ({
+    id: m.id, senderId: m.sender_id, senderName: m.sender_name,
+    isStaff: Boolean(m.is_staff), body: m.body, created_at: m.created_at })) }, 200, cors);
+}
+async function supportReply(env, user, thread, text) {
+  const staff = await isSupportStaff(env, user);
+  const asStaff = staff && thread.user_id !== user.id;
+  await env.DB.prepare("INSERT INTO support_messages (thread_id,sender_id,is_staff,body) VALUES (?,?,?,?)")
+    .bind(thread.id, user.id, asStaff ? 1 : 0, text).run();
+  await env.DB.prepare("UPDATE support_threads SET status='open', updated_at=datetime('now') WHERE id=?")
+    .bind(thread.id).run();
+  if (asStaff) {
+    await notifyUser(env, thread.user_id, "modMessage", { message: text, threadId: thread.id, subject: thread.subject }).catch(() => {});
+    await audit(env, user, "support_reply", "support_thread", thread.id, text.slice(0, 200));
+  } else {
+    await notifyStaff(env, "custom", { text: `${user.username} replied in support: ${text.slice(0, 200)}`, threadId: thread.id }, user.id).catch(() => {});
+  }
+  return asStaff;
+}
+async function v1SupportReply(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const limited = await rateLimit(request, env, cors, "support-reply", 30, 3600, String(user.id)); if (limited) return limited;
+  const body = await readJson(request);
+  const t = await loadSupportThread(env, user, Number(body && (body.threadId ?? body.id)));
+  if (!t) return json({ error: "ThreadNotFound" }, 404, cors);
+  const text = cleanString(body && (body.message ?? body.body), 4000);
+  if (!text) return json({ error: "MessageRequired" }, 400, cors);
+  if (t.status === "closed" && !(await isSupportStaff(env, user)))
+    return json({ error: "ThreadClosed", message: "This conversation is closed. Start a new one from Settings." }, 400, cors);
+  await supportReply(env, user, t, text);
+  return json({ ok: true, threadId: t.id }, 200, cors);
+}
+async function v1SupportStatus(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const t = await loadSupportThread(env, user, Number(body && (body.threadId ?? body.id)));
+  if (!t) return json({ error: "ThreadNotFound" }, 404, cors);
+  const status = body && body.status === "closed" ? "closed" : "open";
+  if (status === "open" && t.user_id !== user.id && !(await isSupportStaff(env, user)))
+    return json({ error: "NotAllowed" }, 403, cors);
+  await env.DB.prepare("UPDATE support_threads SET status=?, updated_at=datetime('now') WHERE id=?")
+    .bind(status, t.id).run();
+  if (await isSupportStaff(env, user)) await audit(env, user, "support_status", "support_thread", t.id, status);
+  return json({ ok: true, threadId: t.id, status }, 200, cors);
+}
+// Legacy panel endpoints, now backed by support threads.
+async function v1LegacyModMessage(request, env, url, cors, action) {
+  const body = await readJson(request);
+  if (action === "dispute") {
+    // A user replying to a staff message: body {id/disputeID: thread, dispute/message: text}
+    const { user, error } = await requireUser(request, env, cors); if (error) return error;
+    const t = await loadSupportThread(env, user, Number(body && (body.disputeID ?? body.id ?? body.threadId)));
+    if (!t || t.user_id !== user.id) return json({ error: "ThreadNotFound" }, 404, cors);
+    const text = cleanString(body && (body.dispute ?? body.message), 4000);
+    if (!text) return json({ error: "MessageRequired" }, 400, cors);
+    await supportReply(env, user, t, text);
+    return json({ ok: true, threadId: t.id }, 200, cors);
+  }
+  const { user, error } = await requirePermission(request, env, cors, "view_reports"); if (error) return error;
+  if (action === "modmessage") {
+    // Panel Messages tab: {target: username, message, disputable}
+    const t = await targetUser(env, body && body.target);
+    if (!t) return json({ error: "UserNotFound", message: "That username does not exist." }, 404, cors);
+    const text = cleanString(body && body.message, 4000);
+    if (!text) return json({ error: "MessageRequired", message: "Write a message first." }, 400, cors);
+    const threadId = await createSupportThread(env, { userId: t.id,
+      subject: "Message from the Blockaburra team", body: text, sender: user, isStaff: true });
+    await audit(env, user, "support_message_user", "user", t.username, text.slice(0, 200));
+    return json({ ok: true, threadId, id: threadId }, 200, cors);
+  }
+  if (action === "modresponse") {
+    const rawId = Number(body && (body.disputeID ?? body.id ?? body.threadId));
+    let t = await loadSupportThread(env, user, rawId);
+    if (!t) { // panel passes the last message id; resolve its thread
+      await ensureSupportTables(env);
+      const m = await env.DB.prepare("SELECT thread_id FROM support_messages WHERE id=?").bind(rawId).first();
+      if (m) t = await loadSupportThread(env, user, m.thread_id);
+    }
+    if (!t) return json({ error: "ThreadNotFound" }, 404, cors);
+    const text = cleanString(body && body.message, 4000);
+    if (!text) return json({ error: "MessageRequired" }, 400, cors);
+    await supportReply(env, user, t, text);
+    return json({ ok: true, threadId: t.id }, 200, cors);
+  }
+  // deletemodmessage: {messageID} (message id, or thread id from old panel)
+  await ensureSupportTables(env);
+  const mid = Number(body && (body.messageID ?? body.id));
+  const m = await env.DB.prepare("SELECT * FROM support_messages WHERE id=?").bind(mid).first();
+  if (m) await env.DB.prepare("DELETE FROM support_messages WHERE id=?").bind(mid).run();
+  else {
+    await env.DB.prepare("DELETE FROM support_messages WHERE thread_id=?").bind(mid).run();
+    await env.DB.prepare("DELETE FROM support_threads WHERE id=?").bind(mid).run();
+  }
+  await audit(env, user, "support_delete_message", "support_message", mid, "");
+  return json({ ok: true }, 200, cors);
+}
+async function v1GetDisputes(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, "view_reports"); if (error) return error;
+  await ensureSupportTables(env);
+  const { results } = await env.DB.prepare(
+    `SELECT t.*, u.username,
+       (SELECT body FROM support_messages m WHERE m.thread_id=t.id AND m.is_staff=1 ORDER BY m.id LIMIT 1) AS staff_body,
+       (SELECT body FROM support_messages m WHERE m.thread_id=t.id AND m.is_staff=0 ORDER BY m.id DESC LIMIT 1) AS user_body
+     FROM support_threads t JOIN users u ON u.id=t.user_id
+     ORDER BY t.updated_at DESC, t.id DESC LIMIT 50`).all();
+  return json({ disputes: results.map(t => ({
+    id: t.id, receiver: t.username, projectID: null, status: t.status,
+    subject: t.subject, dispute: t.user_body || "",
+    message: { message: t.staff_body || t.subject || "" } })) }, 200, cors);
+}
+async function v1GetMessageThread(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const rawId = Number(url.searchParams.get("id") || url.searchParams.get("disputeID") || url.searchParams.get("threadId"));
+  let t = await loadSupportThread(env, user, rawId);
+  if (!t) {
+    await ensureSupportTables(env);
+    const m = await env.DB.prepare("SELECT thread_id FROM support_messages WHERE id=?").bind(rawId).first();
+    if (m) t = await loadSupportThread(env, user, m.thread_id);
+  }
+  if (!t) return json({ thread: [] }, 200, cors);
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM support_messages WHERE thread_id=? ORDER BY id").bind(t.id).all();
+  const thread = results.map(m => ({ id: m.id, threadId: t.id, projectID: null,
+    message: { message: m.is_staff ? m.body : "" },
+    dispute: m.is_staff ? "" : m.body, body: m.body, isStaff: Boolean(m.is_staff),
+    created_at: m.created_at }));
+  return json({ thread }, 200, cors);
+}
 
 // ---------- batch 3: site content (broadcasts/news/changes/what's new) ----------
 // One table, `type` distinguishes: broadcast | news | change | whatsnew.
@@ -2420,6 +2848,9 @@ async function deleteUserCompletely(env, target) {
     ["UPDATE reports SET reporter_id=NULL WHERE reporter_id=?", target.id],
     ["DELETE FROM studio_projects WHERE added_by=?", target.id],
     ["DELETE FROM studio_members WHERE user_id=?", target.id],
+    ["DELETE FROM support_messages WHERE thread_id IN (SELECT id FROM support_threads WHERE user_id=?)", target.id],
+    ["DELETE FROM support_threads WHERE user_id=?", target.id],
+    ["DELETE FROM user_notifications WHERE user_id=?", target.id],
     ["DELETE FROM community_messages WHERE user_id=?", target.id],
     ["DELETE FROM community_members WHERE user_id=?", target.id],
     ["DELETE FROM community_bans WHERE user_id=?", target.id],
@@ -2947,6 +3378,8 @@ async function v1StudioJoinLeave(request, env, url, cors) {
   if (!studio) return json({ error: "StudioNotFound" }, 404, cors);
   if (url.pathname.endsWith("/join")) {
     await env.DB.prepare("INSERT OR IGNORE INTO studio_members (studio_id,user_id) VALUES (?,?)").bind(id, user.id).run();
+    await evaluateBadges(env, studio.owner_id).catch(() => {});
+    await evaluateBadges(env, user.id).catch(() => {});
   } else {
     if (studio.owner_id === user.id) return json({ error: "OwnerCannotLeave" }, 400, cors);
     await env.DB.prepare("DELETE FROM studio_members WHERE studio_id=? AND user_id=?").bind(id, user.id).run();
@@ -2968,6 +3401,7 @@ async function v1StudioAddProject(request, env, url, cors) {
     return json({ error: "OnlyYourOwnProjects" }, 403, cors);
   await env.DB.prepare("INSERT OR IGNORE INTO studio_projects (studio_id,project_id,added_by) VALUES (?,?,?)")
     .bind(studioId, projectId, user.id).run();
+  if (p.featured) await evaluateStudioMemberBadges(env, studioId).catch(() => {});
   return json({ ok: true }, 200, cors);
 }
 async function v1StudioRemoveProject(request, env, url, cors) {
