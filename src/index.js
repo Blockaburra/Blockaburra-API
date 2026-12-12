@@ -592,8 +592,9 @@ async function getProject(request, env, url, cors, [id]) {
   if (!project) return json({ error: "Project not found" }, 404, cors);
   if (project.is_public !== 1) {
     const user = await currentUser(request, env);
-    const ok = user && (user.id === project.user_id || user.is_admin) &&
-      (!user.access_project_id || user.access_project_id === project.id);
+    // A bauth token proves who the user is; owners/admins may load
+    // their own projects even if the token was issued for another one.
+    const ok = user && (user.id === project.user_id || user.is_admin);
     if (!ok) return json({ error: "Project not found" }, 404, cors);
   }
   delete project.storage_key; delete project.thumbnail_key; delete project.assets_json;
@@ -779,7 +780,9 @@ async function v1GetProject(request, env, url, cors) {
   if (!p) return json({ error: "Project not found" }, 404, cors);
   const user = await currentUser(request, env);
   const staffView = user && user.id !== p.user_id && !user.access_project_id && await staffCanViewProject(env, user);
-  const canSee = (p.is_public === 1 && !p.rejected) || (user && (user.id === p.user_id || user.is_admin || staffView) && (!user.access_project_id || user.access_project_id === p.id));
+  const canSee = (p.is_public === 1 && !p.rejected) ||
+    (user && (user.id === p.user_id || user.is_admin || staffView ||
+      (user.access_project_id && user.access_project_id === p.id)));
   if (!canSee) return json({ error: "Project not found" }, 404, cors);
   // Staff viewing a private/rejected project (e.g. opened from the panel)
   // is audit-logged: who viewed what, when (audit row timestamp).
@@ -1201,7 +1204,8 @@ async function visibleProject(request, env, id) {
     return null;
   if (p.is_public === 1 && !p.rejected) return p;
   const user = viewer;
-  if (user && (user.id === p.user_id || user.is_admin) && (!user.access_project_id || user.access_project_id === p.id)) return p;
+  if (user && (user.id === p.user_id || user.is_admin ||
+      (user.access_project_id && user.access_project_id === p.id))) return p;
   // Admins/mods with a project-moderation permission can open any project
   // (panel "Open"); private views are audit-logged in v1GetProject metadata
   // and the admin get endpoint. Normal users still get null (404).
@@ -2834,7 +2838,8 @@ async function v1ProjectAccessToken(request, env, url, cors) {
   const body = await readJson(request);
   const id = Number(body && (body.projectID ?? body.projectId ?? body.id));
   const p = await env.DB.prepare("SELECT id, user_id FROM projects WHERE id=?").bind(id).first();
-  if (!p || (p.user_id !== user.id && !user.is_admin)) return json({ error: "ProjectNotFound" }, 404, cors);
+  if (!p || (p.user_id !== user.id && !user.is_admin && !(await staffCanViewProject(env, user))))
+    return json({ error: "ProjectNotFound" }, 404, cors);
   await ensurePart3Tables(env);
   const token = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
   await env.DB.prepare("INSERT INTO access_tokens (token_hash,user_id,project_id,expires_at) VALUES (?,?,?,?)")
