@@ -850,7 +850,7 @@ async function v1UserFromCode(request, env, url, cors) {
     mustChangePassword: isOwner(full) ? false : Boolean(full.must_change_password),
     ...rankFields(full), standing: !isOwner(full) && full.banned ? 4 : 1, email: full.email,
     loginMethods, privateProfile: Boolean(full.private_profile), canFollowingSeeProfile: Boolean(full.can_following_see),
-    bio: full.bio || "", badges: parseBadges(full), birthdayEntered: true, countryEntered: true, isEmailVerified: true }, 200, cors);
+    bio: full.bio || "", badges: parseBadges(full), ...avatarFields(full), birthdayEntered: true, countryEntered: true, isEmailVerified: true }, 200, cors);
 }
 async function v1UserExists(request, env, url, cors) {
   const username = url.searchParams.get("username") || "";
@@ -875,6 +875,7 @@ async function v1Profile(request, env, url, cors) {
     canFollowingSeeProfile: Boolean(user.can_following_see),
     admin: isOwner(user) || Boolean(user.is_admin), approver: isOwner(user) || Boolean(user.is_admin || user.is_mod),
     isAdmin: isOwner(user) || Boolean(user.is_admin), isMod: Boolean(user.is_mod), role: roleOf(user), ...ownerFields(user), ...rankFields(user), canrankup: await canRankUp(env, user),
+    ...avatarFields(user),
     donator: parseBadges(user).includes("donator"),
     myFeaturedProject: user.featured_project || "", featuredProjectTitle: user.featured_title || "",
     isIPBanned: false, permBanned: !isOwner(user) && Boolean(user.banned), unbanTime: isOwner(user) ? 0 : user.unban_time || 0, banReason: isOwner(user) ? "" : user.ban_reason || "",
@@ -887,6 +888,14 @@ async function v1GetUsername(request, env, url, cors) {
   return json({ username: user.username }, 200, cors);
 }
 const KOOKABURRA_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Blockaburra"><title>Blockaburra</title><rect width="128" height="128" rx="20" fill="#fff6e8"/><rect x="18" y="78" width="92" height="34" rx="10" fill="#e08a2e"/><rect x="38" y="66" width="34" height="16" rx="7" fill="#e08a2e"/><path d="M40 78c-4-20 6-40 24-46 15-5 30 3 35 17 4 12-2 24-13 29H40z" fill="#0e7c86"/><path d="M52 78c2-14 12-24 26-27 3 12-3 23-14 27H52z" fill="#fff6e8"/><path d="M88 40l30 8-27 10c-4-5-5-12-3-18z" fill="#3a2e2a"/><path d="M62 34c3-9 10-15 19-17-2 8-7 14-14 18z" fill="#5d8a66"/><circle cx="82" cy="47" r="6" fill="#fff"/><circle cx="84" cy="47" r="3.2" fill="#223"/></svg>`;
+// Versioned, persistent avatar URL for API responses. The version is the
+// B2 object key, which changes on every upload (see storeAvatar), so a
+// client using this URL can never be served a previous picture from cache.
+function avatarFields(user) {
+  const has = Boolean(user && user.avatar_key);
+  return { hasAvatar: has,
+    avatarUrl: has ? `/api/v1/users/getpfp?username=${encodeURIComponent(user.username)}&v=${encodeURIComponent(user.avatar_key)}` : null };
+}
 async function v1Pfp(request, env, url, cors) {
   try {
     await ensureAccountColumns(env);
@@ -894,12 +903,26 @@ async function v1Pfp(request, env, url, cors) {
     if (username && b2Configured(env)) {
       const user = await env.DB.prepare("SELECT avatar_key, avatar_type FROM users WHERE username=? COLLATE NOCASE").bind(username).first();
       if (user && user.avatar_key) {
+        // The avatar URL is stable per username while the picture behind it
+        // changes, so it must never be cached without revalidation: with
+        // max-age=300 and no ETag, browsers kept showing the previous
+        // picture (or the pre-upload fallback) after a refresh. ETag is the
+        // object key, unique per upload, so revalidation is a cheap 304
+        // (D1 lookup only, no B2 fetch) until the picture actually changes.
+        const etag = `"${user.avatar_key}"`;
+        const cacheHeaders = { "Cache-Control": "public, max-age=0, must-revalidate", ETag: etag, ...cors };
+        const inm = request.headers.get("If-None-Match") || "";
+        if (inm.split(",").map(x => x.trim().replace(/^W\//, "")).includes(etag))
+          return new Response(null, { status: 304, headers: cacheHeaders });
         const res = await b2Get(env, user.avatar_key);
-        if (res.ok) return new Response(res.body, { status: 200, headers: { "Content-Type": user.avatar_type || res.headers.get("Content-Type") || "image/png", "Cache-Control": "public, max-age=300", ...cors } });
+        if (res.ok) return new Response(res.body, { status: 200, headers: { "Content-Type": user.avatar_type || res.headers.get("Content-Type") || "image/png", ...cacheHeaders } });
       }
     }
   } catch (e) { console.error(e); }
-  return new Response(KOOKABURRA_SVG, { status: 200, headers: { "Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=300", ...cors } });
+  // Default picture / transient storage failure: never cache this, or a
+  // momentary failure (or "no picture yet") sticks in browsers and masks
+  // the real avatar after it is uploaded.
+  return new Response(KOOKABURRA_SVG, { status: 200, headers: { "Content-Type": "image/svg+xml", "Cache-Control": "no-store", ...cors } });
 }
 
 
@@ -1616,6 +1639,8 @@ function sniffImage(bytes) {
   if (bytes.length > 3 && bytes[0]===0xff && bytes[1]===0xd8) return ["jpg","image/jpeg"];
   if (bytes.length > 6 && String.fromCharCode(...bytes.slice(0,3))==="GIF") return ["gif","image/gif"];
   if (bytes.length > 12 && String.fromCharCode(...bytes.slice(0,4))==="RIFF" && String.fromCharCode(...bytes.slice(8,12))==="WEBP") return ["webp","image/webp"];
+  if (bytes.length > 12 && String.fromCharCode(...bytes.slice(4,8))==="ftyp" && ["avif","avis"].includes(String.fromCharCode(...bytes.slice(8,12)))) return ["avif","image/avif"];
+  if (bytes.length > 2 && bytes[0]===0x42 && bytes[1]===0x4d) return ["bmp","image/bmp"];
   return null;
 }
 async function storeAvatar(env, userId, request, cors) {
@@ -1627,22 +1652,30 @@ async function storeAvatar(env, userId, request, cors) {
   const bytes = new Uint8Array(await pic.arrayBuffer());
   const sniff = sniffImage(bytes);
   if (!sniff) return { error: json({error:"UnsupportedPictureType"},400,cors) };
-  const key = `avatars/${userId}.${sniff[0]}`;
+  // Unique object key per upload (was avatars/<id>.<ext>, overwritten in
+  // place): the old key doubled as a stable cache identity, so browsers
+  // and any intermediary could keep serving the previous picture at the
+  // same URL after a change. A fresh key makes every upload a new ETag /
+  // versioned URL; the previous object is deleted once D1 points at the new.
+  const suffix = Date.now().toString(36) + bytesToHex(crypto.getRandomValues(new Uint8Array(4)));
+  const key = `avatars/${userId}-${suffix}.${sniff[0]}`;
   try {
-    await b2Put(env, key, bytes, sniff[1]);
     await ensureAccountColumns(env);
+    const prev = await env.DB.prepare("SELECT username, avatar_key FROM users WHERE id=?").bind(userId).first();
+    await b2Put(env, key, bytes, sniff[1]);
     await env.DB.prepare("UPDATE users SET avatar_key=?, avatar_type=? WHERE id=?").bind(key, sniff[1], userId).run();
+    if (prev && prev.avatar_key && prev.avatar_key !== key) await b2Delete(env, prev.avatar_key);
+    return { ok: true, avatarUrl: prev ? avatarFields({ username: prev.username, avatar_key: key }).avatarUrl : null };
   } catch (err) {
     console.error(err);
     await logError(env, request, err).catch(() => {});
     return { error: json({ error: "StorageError", message: "Saving your profile picture to storage failed. Please try again." }, 502, cors) };
   }
-  return { ok: true };
 }
 async function v1SetPfp(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors); if (error) return error;
   const r = await storeAvatar(env, user.id, request, cors);
-  return r.error || json({ ok: true }, 200, cors);
+  return r.error || json({ ok: true, avatarUrl: r.avatarUrl || null }, 200, cors);
 }
 async function v1SetPfpAdmin(request, env, url, cors) {
   const { user, error } = await requirePermission(request, env, cors, "edit_users"); if (error) return error;
