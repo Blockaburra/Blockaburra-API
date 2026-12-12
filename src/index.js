@@ -141,7 +141,8 @@ function matchRoute(method, path) {
     ["POST", /^\/api\/v1\/projects\/toggleviewing$/, "toggleview", v1ToggleSetting("viewing")],
     ["POST", /^\/api\/v1\/projects\/toggleaccountcreation$/, "toggleacct", v1ToggleSetting("accountCreation")],
     ["POST", /^\/api\/v1\/projects\/(?:manualfeature|setCanBeFeatured|softreject|hardreject|restore|modmessage|modresponse|deletemodmessage|deletethumb|dispute)$/, "projadmin", v1ProjectAdminAction],
-    ["GET", /^\/api\/v1\/projects\/getuserstatewrapper$/, "userstate", (r,e,u,c)=>json({loved:false,favourited:false,voted:false},200,c)],
+    ["GET", /^\/api\/v1\/projects\/getuserstatewrapper$/, "userstate", v1UserState],
+    ["GET", /^\/api\/v1\/projects\/communities$/, "projcomms", v1ProjectCommunities],
     ["POST", /^\/api\/v1\/projects\/interactions\/(\w+)Toggle$/, "interact", v1Interaction],
     ["GET", /^\/api\/v1\/projects\/comments$/, "v1comments", v1ListComments],
     ["POST", /^\/api\/v1\/projects\/comments$/, "v1addcomment", v1AddComment],
@@ -161,10 +162,12 @@ function matchRoute(method, path) {
     ["GET", /^\/api\/v1\/admin\/users\/permissions$/, "adminpermsget", v1AdminPermissionsGet],
     ["POST", /^\/api\/v1\/admin\/users\/permissions$/, "adminpermsset", v1AdminPermissionsSet],
     ["GET", /^\/api\/v1\/admin\/projects$/, "adminprojects", v1AdminProjects],
+    ["GET", /^\/api\/v1\/admin\/projects\/get$/, "adminprojectget", v1AdminProjectGet],
     ["POST", /^\/api\/v1\/admin\/projects\/delete$/, "adminprojdel", v1AdminProjectDelete],
     ["GET", /^\/api\/v1\/admin\/comments$/, "admincomments", v1AdminComments],
     ["POST", /^\/api\/v1\/admin\/comments\/delete$/, "admincommentdel", v1AdminCommentDelete],
     ["GET", /^\/api\/v1\/admin\/communities$/, "admincomms", v1AdminCommunities],
+    ["GET", /^\/api\/v1\/admin\/communities\/get$/, "admincommget", v1AdminCommunityGet],
     ["POST", /^\/api\/v1\/admin\/communities\/delete$/, "admincommdel", v1AdminCommunityDelete],
     ["GET", /^\/api\/v1\/admin\/communities\/messages$/, "admincommmsgs", v1AdminCommunityMessages],
     ["POST", /^\/api\/v1\/admin\/communities\/messages\/delete$/, "admincommmsgdel", v1AdminCommunityMessageDelete],
@@ -211,6 +214,9 @@ function matchRoute(method, path) {
     ["POST", /^\/api\/v1\/communities\/messages\/delete$/, "commmsgdel", v1CommunityMessageDelete],
     ["POST", /^\/api\/v1\/communities\/report$/, "commreport", v1CommunityReport],
     ["POST", /^\/api\/v1\/communities\/members\/(?:kick|ban|unban|role)$/, "commmember", v1CommunityMemberAction],
+    ["GET", /^\/api\/v1\/communities\/projects$/, "commprojects", v1CommunityProjects],
+    ["POST", /^\/api\/v1\/communities\/projects\/add$/, "commprojadd", v1CommunityProjectAdd],
+    ["POST", /^\/api\/v1\/communities\/projects\/remove$/, "commprojremove", v1CommunityProjectRemove],
   ];
   for (const [m, pattern, name, handler] of routes) {
     if (m !== method) continue;
@@ -388,6 +394,8 @@ async function ensurePart3Tables(env) {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS studios (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', owner_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))").run();
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS studio_members (studio_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY(studio_id,user_id))").run();
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS studio_projects (studio_id INTEGER NOT NULL, project_id INTEGER NOT NULL, added_by INTEGER NOT NULL, PRIMARY KEY(studio_id,project_id))").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS votes (project_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY(project_id,user_id))").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS community_projects (community_id INTEGER NOT NULL, project_id INTEGER NOT NULL, added_by INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY(community_id,project_id))").run();
   part3TablesReady = true;
 }
 async function logError(env, request, err) {
@@ -654,8 +662,12 @@ async function deleteComment(request, env, url, cors, [id, commentId]) {
   if (error) return error;
   const comment = await env.DB.prepare("SELECT * FROM comments WHERE id=? AND project_id=?").bind(Number(commentId), Number(id)).first();
   if (!comment) return json({ error: "Comment not found" }, 404, cors);
-  if (comment.user_id !== user.id && !(await hasPermission(env, user, "delete_comments"))) return json({ error: "Comment not found" }, 404, cors);
+  const proj = await env.DB.prepare("SELECT user_id, title FROM projects WHERE id=?").bind(comment.project_id).first();
+  const isProjectOwner = proj && proj.user_id === user.id;
+  if (comment.user_id !== user.id && !isProjectOwner && !(await hasPermission(env, user, "delete_comments")))
+    return json({ error: "Comment not found" }, 404, cors);
   await env.DB.prepare("DELETE FROM comments WHERE id=?").bind(comment.id).run();
+  if (comment.user_id !== user.id && !isProjectOwner) await audit(env, user, "delete_comment", "comment", comment.id);
   return json({ ok: true }, 200, cors);
 }
 async function toggleReaction(request, env, url, cors, [id], table) {
@@ -693,15 +705,17 @@ function v1ProjectShape(p) {
     author: { id: p.user_id, username: p.author },
     date: Date.parse(String(p.created_at).replace(" ", "T") + "Z") || 0,
     lastUpdate: Date.parse(String(p.updated_at).replace(" ", "T") + "Z") || 0,
-    featured: Boolean(p.featured), loves: p.like_count || 0, votes: p.like_count || 0, views: p.views || 0,
+    featured: Boolean(p.featured), loves: p.like_count || 0, votes: p.vote_count || 0, favourites: p.favourite_count || 0, views: p.views || 0,
     public: p.is_public === 1, private: p.is_public !== 1,
     remix: p.remix_of || 0, softRejected: p.rejected === 1, hardRejected: p.rejected === 2,
   };
 }
 async function v1FetchProjects(env, { author = null, query = null, limit = 20, offset = 0, type = null, reverse = false, includePrivateFor = null } = {}) {
-  await ensureProjectColumns(env);
+  await ensureProjectColumns(env); await ensurePart3Tables(env);
   let sql = `SELECT p.*, u.username AS author,
-    (SELECT COUNT(*) FROM likes l WHERE l.project_id=p.id) AS like_count
+    (SELECT COUNT(*) FROM likes l WHERE l.project_id=p.id) AS like_count,
+    (SELECT COUNT(*) FROM votes v WHERE v.project_id=p.id) AS vote_count,
+    (SELECT COUNT(*) FROM favourites f WHERE f.project_id=p.id) AS favourite_count
     FROM projects p JOIN users u ON u.id=p.user_id WHERE p.rejected=0`;
   const binds = [];
   if (includePrivateFor && author) {
@@ -714,7 +728,7 @@ async function v1FetchProjects(env, { author = null, query = null, limit = 20, o
   }
   if (type === "featured") sql += " AND p.featured=1";
   const dir = reverse ? "ASC" : "DESC";
-  const order = type === "views" ? `p.views ${dir}` : (type === "votes" || type === "loves") ? `like_count ${dir}` : `p.created_at ${dir}`;
+  const order = type === "views" ? `p.views ${dir}` : type === "votes" ? `vote_count ${dir}` : type === "loves" ? `like_count ${dir}` : `p.created_at ${dir}`;
   sql += ` ORDER BY ${order} LIMIT ? OFFSET ?`;
   binds.push(limit, offset);
   const { results } = await env.DB.prepare(sql).bind(...binds).all();
@@ -723,7 +737,7 @@ async function v1FetchProjects(env, { author = null, query = null, limit = 20, o
 async function v1Frontpage(request, env, url, cors) {
   const latest = await v1FetchProjects(env, { limit: 20 });
   const featured = await v1FetchProjects(env, { limit: 20, type: "featured" });
-  const voted = await v1FetchProjects(env, { limit: 20, type: "loves" });
+  const voted = await v1FetchProjects(env, { limit: 20, type: "votes" });
   const viewed = await v1FetchProjects(env, { limit: 20, type: "views" });
   return json({ latest, featured, voted, viewed, tagged: [], suggested: [], selectedTag: "", blocked: [] }, 200, cors);
 }
@@ -745,16 +759,23 @@ async function v1SearchUsers(request, env, url, cors) {
   return json(results.map(u => ({ id: u.id, username: u.username, badges: [] })), 200, cors);
 }
 async function v1GetProject(request, env, url, cors) {
-  await ensureProjectColumns(env);
+  await ensureProjectColumns(env); await ensurePart3Tables(env);
   const id = Number(url.searchParams.get("projectID") || url.searchParams.get("projectId"));
   const type = url.searchParams.get("requestType") || "metadata";
   const p = await env.DB.prepare(`SELECT p.*, u.username AS author,
-    (SELECT COUNT(*) FROM likes l WHERE l.project_id=p.id) AS like_count
+    (SELECT COUNT(*) FROM likes l WHERE l.project_id=p.id) AS like_count,
+    (SELECT COUNT(*) FROM votes v WHERE v.project_id=p.id) AS vote_count,
+    (SELECT COUNT(*) FROM favourites f WHERE f.project_id=p.id) AS favourite_count
     FROM projects p JOIN users u ON u.id=p.user_id WHERE p.id=?`).bind(id).first();
   if (!p) return json({ error: "Project not found" }, 404, cors);
   const user = await currentUser(request, env);
-  const canSee = (p.is_public === 1 && !p.rejected) || (user && (user.id === p.user_id || user.is_admin) && (!user.access_project_id || user.access_project_id === p.id));
+  const staffView = user && user.id !== p.user_id && !user.access_project_id && await staffCanViewProject(env, user);
+  const canSee = (p.is_public === 1 && !p.rejected) || (user && (user.id === p.user_id || user.is_admin || staffView) && (!user.access_project_id || user.access_project_id === p.id));
   if (!canSee) return json({ error: "Project not found" }, 404, cors);
+  // Staff viewing a private/rejected project (e.g. opened from the panel)
+  // is audit-logged: who viewed what, when (audit row timestamp).
+  if (staffView && (p.is_public !== 1 || p.rejected) && type === "metadata")
+    await audit(env, user, "view_private_project", "project", p.id, p.title || "");
   if (type === "thumbnail") {
     if (p.thumbnail_key && b2Configured(env)) {
       try {
@@ -1142,7 +1163,12 @@ async function visibleProject(request, env, id) {
     return null;
   if (p.is_public === 1 && !p.rejected) return p;
   const user = viewer;
-  return user && (user.id === p.user_id || user.is_admin) && (!user.access_project_id || user.access_project_id === p.id) ? p : null;
+  if (user && (user.id === p.user_id || user.is_admin) && (!user.access_project_id || user.access_project_id === p.id)) return p;
+  // Admins/mods with a project-moderation permission can open any project
+  // (panel "Open"); private views are audit-logged in v1GetProject metadata
+  // and the admin get endpoint. Normal users still get null (404).
+  if (user && !user.access_project_id && await staffCanViewProject(env, user)) return p;
+  return null;
 }
 async function serveAsset(request, env, cors, projectId, rawName) {
   const name = safeAssetName(decodeURIComponent(rawName || ""));
@@ -1215,6 +1241,8 @@ async function v1DeleteProject(request, env, url, cors) {
   await env.DB.prepare("DELETE FROM likes WHERE project_id=?").bind(id).run();
   await env.DB.prepare("DELETE FROM favourites WHERE project_id=?").bind(id).run();
   try { await env.DB.prepare("DELETE FROM studio_projects WHERE project_id=?").bind(id).run(); } catch {}
+  try { await env.DB.prepare("DELETE FROM community_projects WHERE project_id=?").bind(id).run(); } catch {}
+  try { await env.DB.prepare("DELETE FROM votes WHERE project_id=?").bind(id).run(); } catch {}
   try { await env.DB.prepare("UPDATE users SET featured_project=NULL, featured_title='' WHERE featured_project=?").bind(id).run(); } catch {}
   await env.DB.prepare("DELETE FROM projects WHERE id=?").bind(id).run();
   if (!isOwner) await audit(env, user, "delete_project", "project", id, p.title || "");
@@ -2008,16 +2036,50 @@ async function v1ProjectAdminAction(request, env, url, cors) {
   await audit(env, user, `project_${action}`, "project", id, p.title || "");
   return json({ ok: true }, 200, cors);
 }
+async function staffCanViewProject(env, user) {
+  if (!user) return false;
+  if (isOwner(user) || user.is_admin) return true;
+  return (await hasPermission(env, user, "view_reports")) ||
+    (await hasPermission(env, user, "delete_projects")) ||
+    (await hasPermission(env, user, "feature_projects"));
+}
+const INTERACTION_TABLES = { love: "likes", like: "likes", vote: "votes", feature: "votes", favourite: "favourites", favorite: "favourites" };
+async function interactionCounts(env, pid) {
+  await ensurePart3Tables(env);
+  const row = await env.DB.prepare(`SELECT
+    (SELECT COUNT(*) FROM likes WHERE project_id=?) AS loves,
+    (SELECT COUNT(*) FROM votes WHERE project_id=?) AS votes,
+    (SELECT COUNT(*) FROM favourites WHERE project_id=?) AS favourites`).bind(pid, pid, pid).first();
+  return row || { loves: 0, votes: 0, favourites: 0 };
+}
+async function v1UserState(request, env, url, cors) {
+  const pid = Number(url.searchParams.get("projectId") || url.searchParams.get("projectID") || url.searchParams.get("id"));
+  if (!(await visibleProject(request, env, pid))) return json({ error: "ProjectNotFound" }, 404, cors);
+  const user = await currentUser(request, env);
+  let loved = false, voted = false, favourited = false;
+  if (user && !user.access_project_id) {
+    await ensurePart3Tables(env);
+    loved = Boolean(await env.DB.prepare("SELECT 1 AS x FROM likes WHERE project_id=? AND user_id=?").bind(pid, user.id).first());
+    voted = Boolean(await env.DB.prepare("SELECT 1 AS x FROM votes WHERE project_id=? AND user_id=?").bind(pid, user.id).first());
+    favourited = Boolean(await env.DB.prepare("SELECT 1 AS x FROM favourites WHERE project_id=? AND user_id=?").bind(pid, user.id).first());
+  }
+  const counts = await interactionCounts(env, pid);
+  return json({ loved, voted, favourited, hasLoved: loved, hasVoted: voted, hasFavourited: favourited, ...counts }, 200, cors);
+}
 async function v1Interaction(request, env, url, cors, [kind]) {
   const { user, error } = await requireUser(request, env, cors); if (error) return error;
   const body = await readJson(request);
   const pid = Number(body && (body.projectID ?? body.projectId ?? body.id));
   if (!(await visibleProject(request, env, pid))) return json({ error: "ProjectNotFound" }, 404, cors);
-  const table = /love/i.test(kind) ? "likes" : "favourites";
+  // love/like -> likes, vote/feature -> votes, favourite -> favourites.
+  // (Previously voteToggle wrongly wrote to favourites.)
+  const table = INTERACTION_TABLES[String(kind).toLowerCase()] || "votes";
+  await ensurePart3Tables(env);
   const existing = await env.DB.prepare(`SELECT 1 AS x FROM ${table} WHERE project_id=? AND user_id=?`).bind(pid, user.id).first();
-  if (existing) await env.DB.prepare(`DELETE FROM ${table} WHERE project_id=? AND user_id=?`).bind(pid, user.id).run();
-  else await env.DB.prepare(`INSERT OR IGNORE INTO ${table} (project_id,user_id) VALUES (?,?)`).bind(pid, user.id).run();
-  return json({ ok: true, active: !existing }, 200, cors);
+  const desired = body && typeof body.toggle === "boolean" ? body.toggle : !existing;
+  if (desired && !existing) await env.DB.prepare(`INSERT OR IGNORE INTO ${table} (project_id,user_id) VALUES (?,?)`).bind(pid, user.id).run();
+  if (!desired && existing) await env.DB.prepare(`DELETE FROM ${table} WHERE project_id=? AND user_id=?`).bind(pid, user.id).run();
+  return json({ ok: true, active: desired, kind: String(kind).toLowerCase(), ...(await interactionCounts(env, pid)) }, 200, cors);
 }
 
 
@@ -2223,7 +2285,7 @@ async function v1ListComments(request, env, url, cors) {
     `SELECT c.id, c.body, c.created_at, u.username AS author, c.user_id
        FROM comments c JOIN users u ON u.id=c.user_id
       WHERE c.project_id=? ORDER BY c.created_at ASC LIMIT 200`).bind(id).all();
-  return json({ comments: results }, 200, cors);
+  return json({ comments: results, projectOwnerId: project.user_id }, 200, cors);
 }
 async function v1AddComment(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors); if (error) return error;
@@ -2248,9 +2310,14 @@ async function v1DeleteComment(request, env, url, cors) {
   const commentId = Number(body && (body.commentID ?? body.commentId ?? body.id));
   const comment = await env.DB.prepare("SELECT * FROM comments WHERE id=?").bind(commentId).first();
   if (!comment) return json({ error: "CommentNotFound" }, 404, cors);
-  if (comment.user_id !== user.id && !(await hasPermission(env, user, "delete_comments"))) return json({ error: "CommentNotFound" }, 404, cors);
+  // Author, the project owner (comments on their own project page), or
+  // staff with delete_comments may delete. Checked server-side.
+  const proj = await env.DB.prepare("SELECT user_id FROM projects WHERE id=?").bind(comment.project_id).first();
+  const isProjectOwner = proj && proj.user_id === user.id;
+  if (comment.user_id !== user.id && !isProjectOwner && !(await hasPermission(env, user, "delete_comments")))
+    return json({ error: "NotAllowed", message: "Only the comment author, the project owner, or a moderator can delete this comment." }, 403, cors);
   await env.DB.prepare("DELETE FROM comments WHERE id=?").bind(commentId).run();
-  if (comment.user_id !== user.id) await audit(env, user, "delete_comment", "comment", commentId);
+  if (comment.user_id !== user.id && !isProjectOwner) await audit(env, user, "delete_comment", "comment", commentId);
   return json({ ok: true }, 200, cors);
 }
 async function projectWrapperPayload(env, p) {
@@ -2570,6 +2637,25 @@ async function v1AdminProjects(request, env, url, cors) {
       canBeFeatured: Boolean(p.can_be_featured) })), total, page, pageSize,
     pages: Math.max(Math.ceil(total / pageSize), 1) }, 200, cors);
 }
+async function v1AdminProjectGet(request, env, url, cors) {
+  const { user, error } = await requireAnyPermission(request, env, cors, ["feature_projects", "delete_projects", "view_reports"]);
+  if (error) return error;
+  await ensureProjectColumns(env); await ensurePart3Tables(env);
+  const id = Number(url.searchParams.get("id") || url.searchParams.get("projectID"));
+  const proj = await env.DB.prepare(`SELECT p.*, u.username AS author,
+    (SELECT COUNT(*) FROM likes l WHERE l.project_id=p.id) AS like_count,
+    (SELECT COUNT(*) FROM votes v WHERE v.project_id=p.id) AS vote_count,
+    (SELECT COUNT(*) FROM favourites f WHERE f.project_id=p.id) AS favourite_count
+    FROM projects p JOIN users u ON u.id=p.user_id WHERE p.id=?`).bind(id).first();
+  if (!proj) return json({ error: "ProjectNotFound" }, 404, cors);
+  if (proj.is_public !== 1 || proj.rejected)
+    await audit(env, user, "view_private_project", "project", proj.id, proj.title || "");
+  const { results: comments } = await env.DB.prepare(
+    `SELECT c.id, c.body, c.created_at, u.username AS author FROM comments c
+     JOIN users u ON u.id=c.user_id WHERE c.project_id=? ORDER BY c.id DESC LIMIT 100`).bind(id).all();
+  return json({ project: { ...v1ProjectShape(proj), isPublic: proj.is_public === 1, rejected: proj.rejected,
+    instructions: proj.instructions || "", notes: proj.notes || "" }, comments }, 200, cors);
+}
 async function v1AdminProjectDelete(request, env, url, cors) {
   const { user, error } = await requirePermission(request, env, cors, "delete_projects"); if (error) return error;
   await ensureProjectColumns(env);
@@ -2582,6 +2668,8 @@ async function v1AdminProjectDelete(request, env, url, cors) {
   await env.DB.prepare("DELETE FROM likes WHERE project_id=?").bind(id).run();
   await env.DB.prepare("DELETE FROM favourites WHERE project_id=?").bind(id).run();
   try { await env.DB.prepare("DELETE FROM studio_projects WHERE project_id=?").bind(id).run(); } catch {}
+  try { await env.DB.prepare("DELETE FROM community_projects WHERE project_id=?").bind(id).run(); } catch {}
+  try { await env.DB.prepare("DELETE FROM votes WHERE project_id=?").bind(id).run(); } catch {}
   try { await env.DB.prepare("UPDATE users SET featured_project=NULL, featured_title='' WHERE featured_project=?").bind(id).run(); } catch {}
   await env.DB.prepare("DELETE FROM projects WHERE id=?").bind(id).run();
   await audit(env, user, "delete_project", "project", id, p.title || "");
@@ -2630,6 +2718,22 @@ async function v1AdminCommunities(request, env, url, cors) {
   return json({ communities: results.map(c => ({ ...c, isPublic: Boolean(c.is_public) })),
     total, page, pageSize, pages: Math.max(Math.ceil(total / pageSize), 1) }, 200, cors);
 }
+async function v1AdminCommunityGet(request, env, url, cors) {
+  const { user, error } = await requirePermission(request, env, cors, "manage_communities"); if (error) return error;
+  await ensureCommunityTables(env); await ensurePart3Tables(env);
+  const id = Number(url.searchParams.get("id") || url.searchParams.get("communityId"));
+  const community = await fetchCommunity(env, id);
+  if (!community) return json({ error: "CommunityNotFound" }, 404, cors);
+  if (!community.is_public)
+    await audit(env, user, "view_private_community", "community", community.id, community.name || "");
+  const { results: channels } = await env.DB.prepare(
+    "SELECT id,name,topic FROM community_channels WHERE community_id=? ORDER BY id").bind(id).all();
+  const { results: members } = await env.DB.prepare(
+    `SELECT u.id, u.username, m.role FROM community_members m JOIN users u ON u.id=m.user_id
+     WHERE m.community_id=? ORDER BY u.username LIMIT 500`).bind(id).all();
+  const projects = await communityProjectsList(env, id);
+  return json({ community: communityShape(community), channels, members, projects }, 200, cors);
+}
 async function v1AdminCommunityDelete(request, env, url, cors) {
   const { user, error } = await requirePermission(request, env, cors, "manage_communities"); if (error) return error;
   await ensureCommunityTables(env);
@@ -2642,7 +2746,7 @@ async function v1AdminCommunityDelete(request, env, url, cors) {
   return json({ ok: true }, 200, cors);
 }
 async function v1AdminCommunityMessages(request, env, url, cors) {
-  const { error } = await requirePermission(request, env, cors, "manage_communities"); if (error) return error;
+  const { user, error } = await requirePermission(request, env, cors, "manage_communities"); if (error) return error;
   await ensureCommunityTables(env);
   const { page, pageSize, offset } = pageParams(url, 50);
   const communityId = Number(url.searchParams.get("communityId") || url.searchParams.get("id"));
@@ -2651,6 +2755,10 @@ async function v1AdminCommunityMessages(request, env, url, cors) {
   if (communityId) { where += " AND msg.community_id=?"; binds.push(communityId); }
   if (q) { where += " AND msg.body LIKE ? ESCAPE '\\'"; binds.push(`%${escapeLike(q)}%`); }
   const total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM community_messages msg ${where}`).bind(...binds).first()).n;
+  if (communityId) {
+    const c = await fetchCommunity(env, communityId);
+    if (c && !c.is_public) await audit(env, user, "view_private_community", "community", c.id, c.name || "");
+  }
   const { results } = await env.DB.prepare(
     `SELECT msg.id, msg.body, msg.created_at, msg.community_id, msg.channel_id,
             u.username AS author, c.name AS community_name, ch.name AS channel_name
@@ -2744,6 +2852,7 @@ async function fetchStudio(env, id) {
 }
 async function v1StudioList(request, env, url, cors) {
   await ensurePart3Tables(env);
+  const me = await currentUser(request, env);
   const q = cleanString(url.searchParams.get("query"), 64);
   const page = Math.max(parseInt(url.searchParams.get("page") || "0", 10) || 0, 0);
   const { results } = await env.DB.prepare(`SELECT s.*, u.username AS owner_username,
@@ -2752,7 +2861,12 @@ async function v1StudioList(request, env, url, cors) {
     FROM studios s JOIN users u ON u.id=s.owner_id
     WHERE s.title LIKE ? ESCAPE '\\' ORDER BY s.created_at DESC LIMIT 20 OFFSET ?`)
     .bind(`%${escapeLike(q)}%`, page * 20).all();
-  return json(results.map(studioShape), 200, cors);
+  let mine = new Set();
+  if (me) {
+    const rows = await env.DB.prepare("SELECT studio_id FROM studio_members WHERE user_id=?").bind(me.id).all();
+    mine = new Set(rows.results.map(r => r.studio_id));
+  }
+  return json(results.map(r => ({ ...studioShape(r), isMember: mine.has(r.id), isOwner: Boolean(me && me.id === r.owner_id) })), 200, cors);
 }
 async function v1StudioGet(request, env, url, cors) {
   const id = Number(url.searchParams.get("id") || url.searchParams.get("studioID"));
@@ -2761,8 +2875,11 @@ async function v1StudioGet(request, env, url, cors) {
   const { results: members } = await env.DB.prepare(
     "SELECT u.id, u.username FROM studio_members m JOIN users u ON u.id=m.user_id WHERE m.studio_id=? ORDER BY u.username").bind(id).all();
   await ensureProjectColumns(env);
+  await ensurePart3Tables(env);
   const { results: projects } = await env.DB.prepare(`SELECT p.*, u.username AS author,
-    (SELECT COUNT(*) FROM likes l WHERE l.project_id=p.id) AS like_count
+    (SELECT COUNT(*) FROM likes l WHERE l.project_id=p.id) AS like_count,
+    (SELECT COUNT(*) FROM votes v WHERE v.project_id=p.id) AS vote_count,
+    (SELECT COUNT(*) FROM favourites f WHERE f.project_id=p.id) AS favourite_count
     FROM studio_projects sp JOIN projects p ON p.id=sp.project_id JOIN users u ON u.id=p.user_id
     WHERE sp.studio_id=? AND p.is_public=1 AND p.rejected=0 ORDER BY sp.project_id DESC LIMIT 50`).bind(id).all();
   const me = await currentUser(request, env);
@@ -3002,10 +3119,13 @@ async function v1CommunityGet(request, env, url, cors) {
     members = rows.results;
   }
   const banned = ctx.me ? Boolean(await env.DB.prepare("SELECT 1 AS x FROM community_bans WHERE community_id=? AND user_id=?").bind(community.id, ctx.me.id).first()) : false;
+  if (!community.is_public && staff && !member && ctx.me)
+    await audit(env, ctx.me, "view_private_community", "community", community.id, community.name || "");
+  const projects = (community.is_public || member || staff) ? await communityProjectsList(env, community.id) : [];
   return json({ community: communityShape(community, {
       isMember: Boolean(member), myRole: member ? member.role : null, isStaff: staff, banned,
       inviteCode: member || staff ? await currentInvite(env, community.id) : null }),
-    channels, members }, 200, cors);
+    channels, members, projects }, 200, cors);
 }
 async function joinCommunity(env, community, user, cors) {
   const banned = await env.DB.prepare("SELECT 1 AS x FROM community_bans WHERE community_id=? AND user_id=?").bind(community.id, user.id).first();
@@ -3057,6 +3177,7 @@ async function v1CommunityUpdate(request, env, url, cors) {
 async function deleteCommunityRows(env, id) {
   for (const t of ["community_messages","community_channels","community_members","community_bans","community_invites"])
     await env.DB.prepare(`DELETE FROM ${t} WHERE community_id=?`).bind(id).run();
+  try { await env.DB.prepare("DELETE FROM community_projects WHERE community_id=?").bind(id).run(); } catch {}
   await env.DB.prepare("DELETE FROM communities WHERE id=?").bind(id).run();
 }
 async function v1CommunityDelete(request, env, url, cors) {
@@ -3177,6 +3298,85 @@ async function v1CommunityMessageDelete(request, env, url, cors) {
   if (msg.user_id !== user.id && !canModerateCommunity(ctx)) return json({ error: "NotAllowed" }, 403, cors);
   await env.DB.prepare("UPDATE community_messages SET deleted=1, body='' WHERE id=?").bind(msg.id).run();
   return json({ ok: true }, 200, cors);
+}
+async function communityProjectsList(env, communityId) {
+  await ensurePart3Tables(env); await ensureProjectColumns(env);
+  const { results } = await env.DB.prepare(`SELECT p.*, u.username AS author,
+    (SELECT COUNT(*) FROM likes l WHERE l.project_id=p.id) AS like_count,
+    (SELECT COUNT(*) FROM votes v WHERE v.project_id=p.id) AS vote_count,
+    (SELECT COUNT(*) FROM favourites f WHERE f.project_id=p.id) AS favourite_count,
+    cp.added_by, au.username AS added_by_username, cp.created_at AS shared_at
+    FROM community_projects cp JOIN projects p ON p.id=cp.project_id
+    JOIN users u ON u.id=p.user_id LEFT JOIN users au ON au.id=cp.added_by
+    WHERE cp.community_id=? AND p.is_public=1 AND p.rejected=0
+    ORDER BY cp.created_at DESC LIMIT 100`).bind(communityId).all();
+  return results.map(r => ({ ...v1ProjectShape(r), addedBy: r.added_by_username || "", addedById: r.added_by, sharedAt: r.shared_at }));
+}
+async function v1CommunityProjects(request, env, url, cors) {
+  const ctx = await communityContext(request, env, cors,
+    url.searchParams.get("communityId") ?? url.searchParams.get("id"), {});
+  if (ctx.error) return ctx.error;
+  return json({ projects: await communityProjectsList(env, ctx.community.id) }, 200, cors);
+}
+async function v1CommunityProjectAdd(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const ctx = await communityContext(request, env, cors, body && (body.communityId ?? body.id), { user, member: true });
+  if (ctx.error) return ctx.error;
+  const projectId = Number(body && (body.projectID ?? body.projectId ?? body.project));
+  await ensureProjectColumns(env);
+  const proj = await env.DB.prepare("SELECT * FROM projects WHERE id=?").bind(projectId).first();
+  if (!proj) return json({ error: "ProjectNotFound", message: "That project doesn't exist." }, 404, cors);
+  if (proj.is_public !== 1 || proj.rejected)
+    return json({ error: "ProjectNotShared", message: "Share your project first (make it public), then add it to a community." }, 400, cors);
+  // Members share their own projects; community owner/mods and site staff
+  // may add any public project.
+  if (proj.user_id !== user.id && !canModerateCommunity(ctx))
+    return json({ error: "OnlyYourOwnProjects", message: "You can only share your own projects to a community." }, 403, cors);
+  await ensurePart3Tables(env);
+  await env.DB.prepare("INSERT OR IGNORE INTO community_projects (community_id,project_id,added_by) VALUES (?,?,?)")
+    .bind(ctx.community.id, projectId, user.id).run();
+  return json({ ok: true, projects: await communityProjectsList(env, ctx.community.id) }, 200, cors);
+}
+async function v1CommunityProjectRemove(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const ctx = await communityContext(request, env, cors, body && (body.communityId ?? body.id), { user });
+  if (ctx.error) return ctx.error;
+  const projectId = Number(body && (body.projectID ?? body.projectId ?? body.project));
+  await ensurePart3Tables(env);
+  const row = await env.DB.prepare("SELECT * FROM community_projects WHERE community_id=? AND project_id=?")
+    .bind(ctx.community.id, projectId).first();
+  if (!row) return json({ error: "ProjectNotFound", message: "That project isn't in this community." }, 404, cors);
+  const proj = await env.DB.prepare("SELECT user_id FROM projects WHERE id=?").bind(projectId).first();
+  const isProjectOwner = proj && proj.user_id === user.id;
+  if (row.added_by !== user.id && !isProjectOwner && !canModerateCommunity(ctx))
+    return json({ error: "NotAllowed", message: "Only the person who shared it, the project owner, or a community mod can remove it." }, 403, cors);
+  await env.DB.prepare("DELETE FROM community_projects WHERE community_id=? AND project_id=?")
+    .bind(ctx.community.id, projectId).run();
+  return json({ ok: true, projects: await communityProjectsList(env, ctx.community.id) }, 200, cors);
+}
+async function v1ProjectCommunities(request, env, url, cors) {
+  const pid = Number(url.searchParams.get("projectId") || url.searchParams.get("projectID") || url.searchParams.get("id"));
+  if (!(await visibleProject(request, env, pid))) return json({ error: "ProjectNotFound" }, 404, cors);
+  await ensureCommunityTables(env); await ensurePart3Tables(env);
+  const me = await currentUser(request, env);
+  const staff = me ? await isSiteStaff(env, me) : false;
+  const { results } = await env.DB.prepare(`SELECT c.*, u.username AS owner_username,
+    (SELECT COUNT(*) FROM community_members m WHERE m.community_id=c.id) AS member_count,
+    EXISTS(SELECT 1 FROM community_members mm WHERE mm.community_id=c.id AND mm.user_id=?) AS is_member
+    FROM community_projects cp JOIN communities c ON c.id=cp.community_id
+    JOIN users u ON u.id=c.owner_id WHERE cp.project_id=? ORDER BY c.name`)
+    .bind(me ? me.id : 0, pid).all();
+  const communities = results
+    .filter(c => c.is_public === 1 || c.is_member || staff)
+    .map(c => communityShape(c, { isMember: Boolean(c.is_member) }));
+  const { results: studioRows } = await env.DB.prepare(`SELECT s.*, u.username AS owner_username,
+    (SELECT COUNT(*) FROM studio_members m WHERE m.studio_id=s.id) AS member_count,
+    (SELECT COUNT(*) FROM studio_projects sp WHERE sp.studio_id=s.id) AS project_count
+    FROM studio_projects sp JOIN studios s ON s.id=sp.studio_id
+    JOIN users u ON u.id=s.owner_id WHERE sp.project_id=? ORDER BY s.title`).bind(pid).all();
+  return json({ communities, studios: studioRows.map(studioShape) }, 200, cors);
 }
 async function v1CommunityReport(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors); if (error) return error;
