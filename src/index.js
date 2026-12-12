@@ -206,6 +206,14 @@ function matchRoute(method, path) {
     ["POST", /^\/api\/v1\/studios\/addproject$/, "studioadd", v1StudioAddProject],
     ["POST", /^\/api\/v1\/studios\/removeproject$/, "studioremove", v1StudioRemoveProject],
     ["POST", /^\/api\/v1\/studios\/delete$/, "studiodelete", v1StudioDelete],
+    ["GET", /^\/api\/v1\/studios\/mine$/, "studiomine", v1StudioMine],
+    ["POST", /^\/api\/v1\/studios\/update$/, "studioupdate", v1StudioUpdate],
+    ["POST", /^\/api\/v1\/studios\/(?:follow|unfollow)$/, "studiofollow", v1StudioFollow],
+    ["GET", /^\/api\/v1\/studios\/comments$/, "studiocomments", v1StudioComments],
+    ["POST", /^\/api\/v1\/studios\/comments\/add$/, "studiocommentadd", v1StudioCommentAdd],
+    ["POST", /^\/api\/v1\/studios\/comments\/delete$/, "studiocommentdel", v1StudioCommentDelete],
+    ["POST", /^\/api\/v1\/studios\/members\/(?:invite|role|remove)$/, "studiomember", v1StudioMemberAction],
+    ["POST", /^\/api\/v1\/communities\/linkstudio$/, "commlinkstudio", v1CommunityLinkStudio],
     // Batch 5: Communities
     ["GET", /^\/api\/v1\/communities\/list$/, "commlist", v1CommunityList],
     ["GET", /^\/api\/v1\/communities\/mine$/, "commmine", v1CommunityMine],
@@ -403,6 +411,18 @@ async function ensurePart3Tables(env) {
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS studios (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', owner_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))").run();
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS studio_members (studio_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY(studio_id,user_id))").run();
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS studio_projects (studio_id INTEGER NOT NULL, project_id INTEGER NOT NULL, added_by INTEGER NOT NULL, PRIMARY KEY(studio_id,project_id))").run();
+  // Scratch-style studios: curator/manager roles, followers, comments,
+  // open-to-all adding, and an optional linked community (separate
+  // pages/memberships/permissions — just a cross-link).
+  for (const sql of [
+    "ALTER TABLE studios ADD COLUMN linked_community_id INTEGER",
+    "ALTER TABLE studios ADD COLUMN open_to_all INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE studio_members ADD COLUMN role TEXT NOT NULL DEFAULT 'curator'",
+    "ALTER TABLE studio_members ADD COLUMN joined_at TEXT",
+  ]) { try { await env.DB.prepare(sql).run(); } catch {} }
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS studio_followers (studio_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY(studio_id,user_id))").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS studio_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, studio_id INTEGER NOT NULL, user_id INTEGER NOT NULL, body TEXT NOT NULL DEFAULT '', deleted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')))").run();
+  await env.DB.prepare("UPDATE studio_members SET role='manager' WHERE (studio_id,user_id) IN (SELECT id,owner_id FROM studios)").run();
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS votes (project_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY(project_id,user_id))").run();
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS community_projects (community_id INTEGER NOT NULL, project_id INTEGER NOT NULL, added_by INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY(community_id,project_id))").run();
   part3TablesReady = true;
@@ -3325,14 +3345,27 @@ async function v1AdminAudit(request, env, url, cors) {
 function studioShape(r) {
   return { id: r.id, title: r.title, name: r.title, description: r.description || "",
     owner: { id: r.owner_id, username: r.owner_username || "" },
-    members: r.member_count || 0, projects: r.project_count || 0, createdAt: r.created_at };
+    members: r.member_count || 0, projects: r.project_count || 0,
+    followers: r.follower_count || 0, openToAll: Boolean(r.open_to_all),
+    linkedCommunity: r.linked_community_id ? { id: r.linked_community_id, name: r.linked_community_name || "", isPublic: r.linked_community_public === 1 } : null,
+    createdAt: r.created_at };
+}
+async function studioRole(env, studio, user) {
+  if (!user) return null;
+  if (studio.owner_id === user.id || user.is_admin) return "manager";
+  const m = await env.DB.prepare("SELECT role FROM studio_members WHERE studio_id=? AND user_id=?")
+    .bind(studio.id, user.id).first();
+  return m ? (m.role || "curator") : null;
 }
 async function fetchStudio(env, id) {
   await ensurePart3Tables(env);
   return env.DB.prepare(`SELECT s.*, u.username AS owner_username,
     (SELECT COUNT(*) FROM studio_members m WHERE m.studio_id=s.id) AS member_count,
-    (SELECT COUNT(*) FROM studio_projects sp JOIN projects p ON p.id=sp.project_id WHERE sp.studio_id=s.id AND p.is_public=1 AND p.rejected=0) AS project_count
-    FROM studios s JOIN users u ON u.id=s.owner_id WHERE s.id=?`).bind(Number(id)).first();
+    (SELECT COUNT(*) FROM studio_projects sp JOIN projects p ON p.id=sp.project_id WHERE sp.studio_id=s.id AND p.is_public=1 AND p.rejected=0) AS project_count,
+    (SELECT COUNT(*) FROM studio_followers f WHERE f.studio_id=s.id) AS follower_count,
+    lc.name AS linked_community_name, lc.is_public AS linked_community_public
+    FROM studios s JOIN users u ON u.id=s.owner_id
+    LEFT JOIN communities lc ON lc.id=s.linked_community_id WHERE s.id=?`).bind(Number(id)).first();
 }
 async function v1StudioList(request, env, url, cors) {
   await ensurePart3Tables(env);
@@ -3341,8 +3374,11 @@ async function v1StudioList(request, env, url, cors) {
   const page = Math.max(parseInt(url.searchParams.get("page") || "0", 10) || 0, 0);
   const { results } = await env.DB.prepare(`SELECT s.*, u.username AS owner_username,
     (SELECT COUNT(*) FROM studio_members m WHERE m.studio_id=s.id) AS member_count,
-    (SELECT COUNT(*) FROM studio_projects sp JOIN projects p ON p.id=sp.project_id WHERE sp.studio_id=s.id AND p.is_public=1 AND p.rejected=0) AS project_count
+    (SELECT COUNT(*) FROM studio_projects sp JOIN projects p ON p.id=sp.project_id WHERE sp.studio_id=s.id AND p.is_public=1 AND p.rejected=0) AS project_count,
+    (SELECT COUNT(*) FROM studio_followers f WHERE f.studio_id=s.id) AS follower_count,
+    lc.name AS linked_community_name, lc.is_public AS linked_community_public
     FROM studios s JOIN users u ON u.id=s.owner_id
+    LEFT JOIN communities lc ON lc.id=s.linked_community_id
     WHERE s.title LIKE ? ESCAPE '\\' ORDER BY s.created_at DESC LIMIT 20 OFFSET ?`)
     .bind(`%${escapeLike(q)}%`, page * 20).all();
   let mine = new Set();
@@ -3357,7 +3393,10 @@ async function v1StudioGet(request, env, url, cors) {
   const studio = await fetchStudio(env, id);
   if (!studio) return json({ error: "StudioNotFound" }, 404, cors);
   const { results: members } = await env.DB.prepare(
-    "SELECT u.id, u.username FROM studio_members m JOIN users u ON u.id=m.user_id WHERE m.studio_id=? ORDER BY u.username").bind(id).all();
+    `SELECT u.id, u.username, CASE WHEN u.id=? THEN 'manager' ELSE COALESCE(m.role,'curator') END AS role
+     FROM studio_members m JOIN users u ON u.id=m.user_id WHERE m.studio_id=?
+     ORDER BY CASE WHEN u.id=? THEN 0 WHEN m.role='manager' THEN 1 ELSE 2 END, u.username`)
+    .bind(studio.owner_id, id, studio.owner_id).all();
   await ensureProjectColumns(env);
   await ensurePart3Tables(env);
   const { results: projects } = await env.DB.prepare(`SELECT p.*, u.username AS author,
@@ -3367,8 +3406,13 @@ async function v1StudioGet(request, env, url, cors) {
     FROM studio_projects sp JOIN projects p ON p.id=sp.project_id JOIN users u ON u.id=p.user_id
     WHERE sp.studio_id=? AND p.is_public=1 AND p.rejected=0 ORDER BY sp.project_id DESC LIMIT 50`).bind(id).all();
   const me = await currentUser(request, env);
+  const following = me ? Boolean(await env.DB.prepare(
+    "SELECT 1 AS x FROM studio_followers WHERE studio_id=? AND user_id=?").bind(id, me.id).first()) : false;
   return json({ ...studioShape(studio), members, projects: projects.map(v1ProjectShape),
-    isMember: Boolean(me && members.some(m => m.id === me.id)), isOwner: Boolean(me && me.id === studio.owner_id) }, 200, cors);
+    isMember: Boolean(me && members.some(m => m.id === me.id)),
+    isOwner: Boolean(me && me.id === studio.owner_id),
+    myRole: me ? await studioRole(env, studio, me) : null,
+    isFollowing: following }, 200, cors);
 }
 async function v1StudioCreate(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors); if (error) return error;
@@ -3379,7 +3423,9 @@ async function v1StudioCreate(request, env, url, cors) {
   await ensurePart3Tables(env);
   const result = await env.DB.prepare("INSERT INTO studios (title,description,owner_id) VALUES (?,?,?)")
     .bind(title, cleanString(body && body.description, 1000), user.id).run();
-  await env.DB.prepare("INSERT OR IGNORE INTO studio_members (studio_id,user_id) VALUES (?,?)")
+  await env.DB.prepare("INSERT OR IGNORE INTO studio_members (studio_id,user_id,role) VALUES (?,?, 'manager')")
+    .bind(result.meta.last_row_id, user.id).run();
+  await env.DB.prepare("INSERT OR IGNORE INTO studio_followers (studio_id,user_id) VALUES (?,?)")
     .bind(result.meta.last_row_id, user.id).run();
   return json({ id: result.meta.last_row_id, ok: true }, 201, cors);
 }
@@ -3390,7 +3436,7 @@ async function v1StudioJoinLeave(request, env, url, cors) {
   const studio = await fetchStudio(env, id);
   if (!studio) return json({ error: "StudioNotFound" }, 404, cors);
   if (url.pathname.endsWith("/join")) {
-    await env.DB.prepare("INSERT OR IGNORE INTO studio_members (studio_id,user_id) VALUES (?,?)").bind(id, user.id).run();
+    await env.DB.prepare("INSERT OR IGNORE INTO studio_members (studio_id,user_id,role) VALUES (?,?, 'curator')").bind(id, user.id).run();
     await evaluateBadges(env, studio.owner_id).catch(() => {});
     await evaluateBadges(env, user.id).catch(() => {});
   } else {
@@ -3406,11 +3452,13 @@ async function v1StudioAddProject(request, env, url, cors) {
   const projectId = Number(body && (body.projectID ?? body.projectId));
   const studio = await fetchStudio(env, studioId);
   if (!studio) return json({ error: "StudioNotFound" }, 404, cors);
-  const member = await env.DB.prepare("SELECT 1 AS x FROM studio_members WHERE studio_id=? AND user_id=?").bind(studioId, user.id).first();
-  if (!member && studio.owner_id !== user.id && !user.is_admin) return json({ error: "JoinStudioFirst" }, 403, cors);
+  const role = await studioRole(env, studio, user);
+  if (!role && !studio.open_to_all) return json({ error: "JoinStudioFirst" }, 403, cors);
   const p = await env.DB.prepare("SELECT * FROM projects WHERE id=?").bind(projectId).first();
   if (!p || p.is_public !== 1 || p.rejected) return json({ error: "ProjectNotFound" }, 404, cors);
-  if (p.user_id !== user.id && studio.owner_id !== user.id && !user.is_admin)
+  // Curators (and anyone, if open) add their own projects; managers
+  // can curate any public project into the studio.
+  if (p.user_id !== user.id && role !== "manager")
     return json({ error: "OnlyYourOwnProjects" }, 403, cors);
   await env.DB.prepare("INSERT OR IGNORE INTO studio_projects (studio_id,project_id,added_by) VALUES (?,?,?)")
     .bind(studioId, projectId, user.id).run();
@@ -3426,7 +3474,10 @@ async function v1StudioRemoveProject(request, env, url, cors) {
   if (!studio) return json({ error: "StudioNotFound" }, 404, cors);
   const row = await env.DB.prepare("SELECT * FROM studio_projects WHERE studio_id=? AND project_id=?").bind(studioId, projectId).first();
   if (!row) return json({ error: "ProjectNotFound" }, 404, cors);
-  if (row.added_by !== user.id && studio.owner_id !== user.id && !user.is_admin) return json({ error: "NotAllowed" }, 403, cors);
+  const proj = await env.DB.prepare("SELECT user_id FROM projects WHERE id=?").bind(projectId).first();
+  if (row.added_by !== user.id && (!proj || proj.user_id !== user.id) &&
+      (await studioRole(env, studio, user)) !== "manager")
+    return json({ error: "NotAllowed" }, 403, cors);
   await env.DB.prepare("DELETE FROM studio_projects WHERE studio_id=? AND project_id=?").bind(studioId, projectId).run();
   return json({ ok: true }, 200, cors);
 }
@@ -3439,7 +3490,150 @@ async function v1StudioDelete(request, env, url, cors) {
   if (studio.owner_id !== user.id && !user.is_admin) return json({ error: "NotAllowed" }, 403, cors);
   await env.DB.prepare("DELETE FROM studio_projects WHERE studio_id=?").bind(id).run();
   await env.DB.prepare("DELETE FROM studio_members WHERE studio_id=?").bind(id).run();
+  await env.DB.prepare("DELETE FROM studio_followers WHERE studio_id=?").bind(id).run();
+  await env.DB.prepare("DELETE FROM studio_comments WHERE studio_id=?").bind(id).run();
   await env.DB.prepare("DELETE FROM studios WHERE id=?").bind(id).run();
+  return json({ ok: true }, 200, cors);
+}
+
+
+async function v1StudioMine(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  await ensurePart3Tables(env); await ensureCommunityTables(env);
+  const { results } = await env.DB.prepare(`SELECT s.*, u.username AS owner_username,
+    (SELECT COUNT(*) FROM studio_members m WHERE m.studio_id=s.id) AS member_count,
+    (SELECT COUNT(*) FROM studio_projects sp JOIN projects p ON p.id=sp.project_id WHERE sp.studio_id=s.id AND p.is_public=1 AND p.rejected=0) AS project_count,
+    (SELECT COUNT(*) FROM studio_followers f WHERE f.studio_id=s.id) AS follower_count,
+    lc.name AS linked_community_name, lc.is_public AS linked_community_public,
+    COALESCE((SELECT role FROM studio_members mm WHERE mm.studio_id=s.id AND mm.user_id=?), '') AS my_role
+    FROM studios s JOIN users u ON u.id=s.owner_id
+    LEFT JOIN communities lc ON lc.id=s.linked_community_id
+    WHERE s.owner_id=? OR s.id IN (SELECT studio_id FROM studio_members WHERE user_id=?)
+    ORDER BY s.title`).bind(user.id, user.id, user.id).all();
+  return json({ studios: results.map(r => ({ ...studioShape(r), isMember: true,
+    isOwner: r.owner_id === user.id, myRole: r.owner_id === user.id ? "manager" : (r.my_role || "curator") })) }, 200, cors);
+}
+async function v1StudioUpdate(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const id = Number(body && (body.id ?? body.studioID ?? body.studioId));
+  const studio = await fetchStudio(env, id);
+  if (!studio) return json({ error: "StudioNotFound" }, 404, cors);
+  if ((await studioRole(env, studio, user)) !== "manager") return json({ error: "NotAllowed" }, 403, cors);
+  const title = body.title !== undefined ? cleanString(body.title, 80) : studio.title;
+  if (!title) return json({ error: "TitleRequired" }, 400, cors);
+  const description = body.description !== undefined ? cleanString(body.description, 1000) : studio.description;
+  const open = body.openToAll !== undefined ? (body.openToAll ? 1 : 0) : (studio.open_to_all || 0);
+  let linked = studio.linked_community_id || null;
+  if (body.linkedCommunityId !== undefined) {
+    linked = body.linkedCommunityId ? Number(body.linkedCommunityId) : null;
+    if (linked) {
+      await ensureCommunityTables(env);
+      const c = await env.DB.prepare("SELECT * FROM communities WHERE id=?").bind(linked).first();
+      if (!c) return json({ error: "CommunityNotFound" }, 404, cors);
+      const cm = await communityMembership(env, linked, user.id);
+      if (!user.is_admin && c.owner_id !== user.id && !(cm && (cm.role === "owner" || cm.role === "mod")))
+        return json({ error: "NotAllowed", message: "You need to own or moderate that community to link it." }, 403, cors);
+    }
+  }
+  await env.DB.prepare("UPDATE studios SET title=?, description=?, open_to_all=?, linked_community_id=? WHERE id=?")
+    .bind(title, description, open, linked, id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1StudioFollow(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const id = Number(body && (body.id ?? body.studioID ?? body.studioId));
+  if (!(await fetchStudio(env, id))) return json({ error: "StudioNotFound" }, 404, cors);
+  if (url.pathname.endsWith("/follow"))
+    await env.DB.prepare("INSERT OR IGNORE INTO studio_followers (studio_id,user_id) VALUES (?,?)").bind(id, user.id).run();
+  else
+    await env.DB.prepare("DELETE FROM studio_followers WHERE studio_id=? AND user_id=?").bind(id, user.id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1StudioComments(request, env, url, cors) {
+  const id = Number(url.searchParams.get("id") || url.searchParams.get("studioID"));
+  if (!(await fetchStudio(env, id))) return json({ error: "StudioNotFound" }, 404, cors);
+  const { results } = await env.DB.prepare(`SELECT c.id, c.body, c.created_at, u.id AS user_id, u.username
+    FROM studio_comments c JOIN users u ON u.id=c.user_id
+    WHERE c.studio_id=? AND c.deleted=0 ORDER BY c.id DESC LIMIT 100`).bind(id).all();
+  return json({ comments: results }, 200, cors);
+}
+async function v1StudioCommentAdd(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const limited = await rateLimit(request, env, cors, "studio-comment", 30, 3600, String(user.id)); if (limited) return limited;
+  const body = await readJson(request);
+  const id = Number(body && (body.id ?? body.studioID ?? body.studioId));
+  if (!(await fetchStudio(env, id))) return json({ error: "StudioNotFound" }, 404, cors);
+  const text = cleanString(body && body.body, 1000);
+  if (!text) return json({ error: "CommentRequired" }, 400, cors);
+  const problem = await communityTextProblem(env, text);
+  if (problem) return json({ error: "BlockedContent", message: problem }, 400, cors);
+  const r = await env.DB.prepare("INSERT INTO studio_comments (studio_id,user_id,body) VALUES (?,?,?)")
+    .bind(id, user.id, text).run();
+  return json({ id: r.meta.last_row_id, ok: true }, 201, cors);
+}
+async function v1StudioCommentDelete(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const commentId = Number(body && (body.commentId ?? body.id));
+  await ensurePart3Tables(env);
+  const c = await env.DB.prepare("SELECT * FROM studio_comments WHERE id=?").bind(commentId).first();
+  if (!c) return json({ error: "CommentNotFound" }, 404, cors);
+  const studio = await fetchStudio(env, c.studio_id);
+  if (c.user_id !== user.id && (await studioRole(env, studio, user)) !== "manager" &&
+      !(await isSiteStaff(env, user)))
+    return json({ error: "NotAllowed" }, 403, cors);
+  await env.DB.prepare("UPDATE studio_comments SET deleted=1 WHERE id=?").bind(commentId).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1StudioMemberAction(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const id = Number(body && (body.id ?? body.studioID ?? body.studioId));
+  const studio = await fetchStudio(env, id);
+  if (!studio) return json({ error: "StudioNotFound" }, 404, cors);
+  if ((await studioRole(env, studio, user)) !== "manager") return json({ error: "NotAllowed" }, 403, cors);
+  const username = cleanString(body && body.username, 64);
+  const target = username
+    ? await env.DB.prepare("SELECT id, username FROM users WHERE username=? COLLATE NOCASE").bind(username).first()
+    : await env.DB.prepare("SELECT id, username FROM users WHERE id=?").bind(Number(body && body.userId)).first();
+  if (!target) return json({ error: "UserNotFound" }, 404, cors);
+  if (url.pathname.endsWith("/invite")) {
+    await env.DB.prepare("INSERT OR IGNORE INTO studio_members (studio_id,user_id,role) VALUES (?,?, 'curator')")
+      .bind(id, target.id).run();
+    return json({ ok: true, username: target.username }, 200, cors);
+  }
+  if (target.id === studio.owner_id) return json({ error: "OwnerProtected" }, 403, cors);
+  if (url.pathname.endsWith("/role")) {
+    if (studio.owner_id !== user.id && !user.is_admin) return json({ error: "OnlyOwner" }, 403, cors);
+    const role = body.role === "manager" ? "manager" : "curator";
+    await env.DB.prepare("INSERT INTO studio_members (studio_id,user_id,role) VALUES (?,?,?) ON CONFLICT(studio_id,user_id) DO UPDATE SET role=excluded.role")
+      .bind(id, target.id, role).run();
+    return json({ ok: true, role }, 200, cors);
+  }
+  await env.DB.prepare("DELETE FROM studio_members WHERE studio_id=? AND user_id=?").bind(id, target.id).run();
+  return json({ ok: true }, 200, cors);
+}
+async function v1CommunityLinkStudio(request, env, url, cors) {
+  const { user, error } = await requireUser(request, env, cors); if (error) return error;
+  const body = await readJson(request);
+  const communityId = Number(body && (body.communityId ?? body.id));
+  const studioId = body && body.studioId ? Number(body.studioId) : null;
+  await ensureCommunityTables(env);
+  const c = await env.DB.prepare("SELECT * FROM communities WHERE id=?").bind(communityId).first();
+  if (!c) return json({ error: "CommunityNotFound" }, 404, cors);
+  const cm = await communityMembership(env, communityId, user.id);
+  if (!user.is_admin && c.owner_id !== user.id && !(cm && (cm.role === "owner" || cm.role === "mod")))
+    return json({ error: "NotAllowed" }, 403, cors);
+  if (studioId) {
+    const studio = await fetchStudio(env, studioId);
+    if (!studio) return json({ error: "StudioNotFound" }, 404, cors);
+    if ((await studioRole(env, studio, user)) !== "manager") return json({ error: "NotAllowed" }, 403, cors);
+    await env.DB.prepare("UPDATE studios SET linked_community_id=? WHERE id=?").bind(communityId, studioId).run();
+  } else {
+    await env.DB.prepare("UPDATE studios SET linked_community_id=NULL WHERE linked_community_id=?").bind(communityId).run();
+  }
   return json({ ok: true }, 200, cors);
 }
 
@@ -3609,10 +3803,19 @@ async function v1CommunityGet(request, env, url, cors) {
   if (!community.is_public && staff && !member && ctx.me)
     await audit(env, ctx.me, "view_private_community", "community", community.id, community.name || "");
   const projects = (community.is_public || member || staff) ? await communityProjectsList(env, community.id) : [];
+  await ensurePart3Tables(env);
+  const linkedRows = await env.DB.prepare(`SELECT s.id, s.title, s.description,
+    (SELECT COUNT(*) FROM studio_projects sp JOIN projects p ON p.id=sp.project_id
+     WHERE sp.studio_id=s.id AND p.is_public=1 AND p.rejected=0) AS project_count,
+    (SELECT COUNT(*) FROM studio_followers f WHERE f.studio_id=s.id) AS follower_count
+    FROM studios s WHERE s.linked_community_id=? ORDER BY s.title`).bind(community.id).all();
+  const linkedStudios = linkedRows.results.map(r => ({ id: r.id, title: r.title,
+    description: r.description || "", projects: r.project_count || 0, followers: r.follower_count || 0 }));
   return json({ community: communityShape(community, {
       isMember: Boolean(member), myRole: member ? member.role : null, isStaff: staff, banned,
+      linkedStudios,
       inviteCode: member || staff ? await currentInvite(env, community.id) : null }),
-    channels, members, projects }, 200, cors);
+    channels, members, projects, linkedStudios }, 200, cors);
 }
 async function joinCommunity(env, community, user, cors) {
   const banned = await env.DB.prepare("SELECT 1 AS x FROM community_bans WHERE community_id=? AND user_id=?").bind(community.id, user.id).first();
