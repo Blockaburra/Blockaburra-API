@@ -1426,10 +1426,10 @@ function parseBadges(user) { try { const b = JSON.parse(user.badges_json || "[]"
 // mod=Guard Kookaburra (is_mod), admin=King Kookaburra (is_admin, incl. owner).
 // Permission logic unchanged; keep names/meanings in sync with Home ranks.js.
 const RANKS = {
-  new: { id: "new", name: "New Chick", meaning: "A brand-new Blockaburra member. They can make and share projects, comment and join in, but some things (like uploading projects with custom extensions) unlock after they rank up to Kookaburra." },
-  member: { id: "member", name: "Kookaburra", meaning: "A full Blockaburra member. They can make and share projects (including ones with custom extensions), comment, follow people and join communities. No moderation powers." },
-  mod: { id: "mod", name: "Guard Kookaburra", meaning: "A moderator. As well as everything a Kookaburra can do, they help keep Blockaburra safe: they get the moderation permission set (view/edit/ban users, manage badges, feature and delete projects, delete comments, manage content and communities, reports, error and audit logs) unless an admin changes their individual permissions." },
-  admin: { id: "admin", name: "King Kookaburra", meaning: "An administrator (the site owner is a King Kookaburra too). They can do everything a Guard Kookaburra can, plus every other permission: change ranks/roles, manage individual permissions, delete users, reset passwords, change site settings and export site data." },
+  new: { id: "new", name: "New Chick", sublabel: "Limited user", meaning: "A brand-new Blockaburra member. They can make and share projects, comment and join in, but some things (like uploading projects with custom extensions) unlock after they rank up to Kookaburra." },
+  member: { id: "member", name: "Kookaburra", sublabel: "Regular user", meaning: "A full Blockaburra member. They can make and share projects (including ones with custom extensions), comment, follow people and join communities. No moderation powers." },
+  mod: { id: "mod", name: "Guard Kookaburra", sublabel: "Moderator", meaning: "A moderator. As well as everything a Kookaburra can do, they help keep Blockaburra safe: they get the moderation permission set (view/edit/ban users, manage badges, feature and delete projects, delete comments, manage content and communities, reports, error and audit logs) unless an admin changes their individual permissions." },
+  admin: { id: "admin", name: "King Kookaburra", sublabel: "Administrator", meaning: "An administrator (the site owner is a King Kookaburra too). They can do everything a Guard Kookaburra can, plus every other permission: change ranks/roles, manage individual permissions, delete users, reset passwords, change site settings and export site data." },
 };
 function rankOfUser(user) {
   if (!user) return RANKS.member;
@@ -1440,7 +1440,7 @@ function rankOfUser(user) {
 function rankFields(user) {
   const r = rankOfUser(user);
   return { rank: r.id === "admin" ? 2 : r.id === "new" ? 0 : 1, rankId: r.id, rankName: r.name,
-    rankMeaning: r.meaning, rankLevel: Number(!user || user.rank_level == null ? 1 : user.rank_level) };
+    rankSublabel: r.sublabel, rankMeaning: r.meaning, rankLevel: Number(!user || user.rank_level == null ? 1 : user.rank_level) };
 }
 async function canRankUp(env, user) {
   if (rankOfUser(user).id !== "new") return false;
@@ -1478,7 +1478,7 @@ const OWNER_USERNAME = "Blockaburra"; // user #1; locked forever (see guardTarge
 function isOwner(user) { return Boolean(user) && Number(user.id) === OWNER_USER_ID; }
 function ownerProtected(cors) {
   return json({ error: "OwnerProtected", ownerLocked: true,
-    message: "The site owner account (Blockaburra) is locked with full access forever. It cannot be demoted, banned, suspended, deleted, renamed, have its rank or permissions changed, or have its password reset by anyone." }, 403, cors);
+    message: "The site owner account (Blockaburra) is locked with full access forever. It cannot be demoted, banned, suspended, deleted, renamed, have its rank or permissions changed, or have its password reset by anyone. Only the owner themselves can change the owner's badges." }, 403, cors);
 }
 function ownerFields(user) {
   const owner = isOwner(user);
@@ -1848,6 +1848,10 @@ async function v1SetBadges(request, env, url, cors) {
   const { user, error } = await requirePermission(request, env, cors, "manage_badges"); if (error) return error;
   const body = await readJson(request); const t = await targetUser(env, body && body.target);
   if (!t) return json({ error: "UserNotFound" }, 404, cors);
+  // Owner-lock exception, badges only: the owner may award/remove their
+  // OWN badges. Anyone else targeting the owner is OwnerProtected, and
+  // every other owner protection still applies everywhere else.
+  if (isOwner(t) && !isOwner(user)) return ownerProtected(cors);
   if (t.id !== user.id) { const guard = guardTarget(user, t, cors); if (guard) return guard; }
   await env.DB.prepare("UPDATE users SET badges_json=? WHERE id=?").bind(JSON.stringify(cleanBadges(body.badges)), t.id).run();
   await audit(env, user, "set_badges", "user", t.username, cleanBadges(body.badges).join(","));
@@ -1860,6 +1864,9 @@ async function v1SetBadgesMultiple(request, env, url, cors) {
     const t = await targetUser(env, name); if (!t) continue;
     const next = body.removing ? parseBadges(t).filter(b => !(Array.isArray(body.badges) ? body.badges : []).includes(b))
       : [...new Set([...parseBadges(t), ...cleanBadges(body.badges)])];
+    // Same badges-only exception as v1SetBadges: owner editing own badges
+    // is allowed; anyone else targeting the owner is skipped (protected).
+    if (isOwner(t) && !isOwner(user)) continue;
     if (t.id !== user.id && guardTarget(user, t, cors)) continue;
     await env.DB.prepare("UPDATE users SET badges_json=? WHERE id=?").bind(JSON.stringify(next), t.id).run();
     await audit(env, user, body.removing ? "remove_badges" : "award_badges", "user", t.username, cleanBadges(body.badges).join(","));
