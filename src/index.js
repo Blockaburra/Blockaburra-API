@@ -1,7 +1,7 @@
 // Blockaburra API — original starter code for Cloudflare Workers + D1.
 // No dependencies. Secrets come from Worker secrets / vars, never from code.
 //
-// Required binding: DB (D1)
+// Required bindings: DB (D1), CLOUD (Durable Object, class CloudVariables)
 // Vars: ALLOWED_ORIGIN (e.g. https://blockaburra.is-a.dev)
 // Project storage: Backblaze B2 via its S3-compatible API (SigV4, below).
 // Worker secrets (dashboard or wrangler secret put, never git):
@@ -24,6 +24,7 @@ export default {
     }
 
     try {
+      if (url.pathname === "/cloud") return await handleCloud(request, env, url, cors);
       const route = matchRoute(request.method, url.pathname);
       if (!route) return json({ error: "Not found" }, 404, cors);
       if (route.name !== "health" && !env.DB) {
@@ -465,7 +466,7 @@ function publicUser(user) {
 // ---------- routes ----------
 
 function health(request, env, url, cors) {
-  return json({ ok: true, service: "blockaburra-api", databaseConfigured: Boolean(env.DB) }, 200, cors);
+  return json({ ok: true, service: "blockaburra-api", databaseConfigured: Boolean(env.DB), cloudConfigured: Boolean(env.CLOUD) }, 200, cors);
 }
 
 async function register(request, env, url, cors) {
@@ -4129,4 +4130,161 @@ async function v1CommunityMemberAction(request, env, url, cors) {
     await env.DB.prepare("DELETE FROM community_bans WHERE community_id=? AND user_id=?").bind(ctx.community.id, target.id).run();
   } else return json({ error: "NotFound" }, 404, cors);
   return json({ ok: true }, 200, cors);
+}
+
+// ---------- Cloud variables (Scratch/TurboWarp websocket protocol) ----------
+// Editor/player connect to wss://<api>/cloud?project_id=<id>[&token=<session>]
+// then speak newline-delimited JSON: {method:"handshake"|"set"|"create"|
+// "rename"|"delete", user, project_id, name, value, new_name}. The server
+// replies with {method:"set", name, value} lines. One SQLite-backed Durable
+// Object per project stores the values and broadcasts updates to every
+// connected client, so values persist and sync live.
+// Access: public projects are readable by anyone (anonymous included) and
+// writable by any signed-in, non-banned user. Private projects are only
+// readable/writable by their owner (or an admin). Everyone else gets close
+// code 4004, which the editor treats as "disabled, do not reconnect".
+const CLOUD_MAX_VARS = 10; // same cap as Scratch
+const CLOUD_MAX_NAME = 100;
+const CLOUD_MAX_VALUE = 256; // digits, same cap as Scratch
+const CLOUD_VALUE_RE = /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/;
+
+async function cloudUser(request, env, url) {
+  const token = url.searchParams.get("token");
+  if (token) {
+    const row = await env.DB.prepare(
+      `SELECT u.id, u.username, u.is_admin FROM sessions s JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = ? AND s.expires_at > datetime('now')`
+    ).bind(await sha256Hex(token)).first();
+    if (row) { if (row.id === 1) row.is_admin = 1; return row; }
+    return null;
+  }
+  return currentUser(request, env);
+}
+
+function cloudDeny() {
+  const pair = new WebSocketPair();
+  pair[1].accept();
+  pair[1].close(4004, "Cloud variables are not available for this project");
+  return new Response(null, { status: 101, webSocket: pair[0] });
+}
+
+async function handleCloud(request, env, url, cors) {
+  if ((request.headers.get("Upgrade") || "").toLowerCase() !== "websocket") {
+    return json({ ok: true, service: "blockaburra-cloud", protocol: "scratch-cloud-websocket",
+      usage: "Connect via websocket to /cloud?project_id=<id> and send a handshake message." }, 426, cors);
+  }
+  if (!env.CLOUD) return json({ error: "Cloud variables are not configured" }, 503, cors);
+  const origin = request.headers.get("Origin") || "";
+  const allowed = (env.ALLOWED_ORIGIN || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (origin && !allowed.includes(origin)) return json({ error: "Origin not allowed" }, 403, cors);
+  const projectId = url.searchParams.get("project_id") || "";
+  if (!/^\d+$/.test(projectId) || projectId === "0") return cloudDeny();
+  const project = await env.DB.prepare("SELECT id, user_id, is_public FROM projects WHERE id = ?")
+    .bind(Number(projectId)).first();
+  if (!project) return cloudDeny();
+  const user = await cloudUser(request, env, url);
+  const isOwnerOrAdmin = Boolean(user && (user.id === project.user_id || user.is_admin));
+  if (project.is_public !== 1 && !isOwnerOrAdmin) return cloudDeny();
+  const canWrite = Boolean(user) && !(await isBanned(env, user.id));
+  const stub = env.CLOUD.get(env.CLOUD.idFromName(`project:${project.id}`));
+  const forwardUrl = new URL(url);
+  forwardUrl.searchParams.delete("token");
+  const headers = new Headers(request.headers);
+  headers.set("x-bb-project-id", String(project.id));
+  headers.set("x-bb-username", user ? user.username : "player");
+  headers.set("x-bb-can-write", canWrite ? "1" : "0");
+  return stub.fetch(new Request(forwardUrl, { method: "GET", headers }));
+}
+
+export class CloudVariables {
+  constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+
+  async fetch(request) {
+    if ((request.headers.get("Upgrade") || "").toLowerCase() !== "websocket")
+      return new Response("Expected websocket", { status: 426 });
+    const pair = new WebSocketPair();
+    this.ctx.acceptWebSocket(pair[1]);
+    pair[1].serializeAttachment({
+      projectId: request.headers.get("x-bb-project-id") || "",
+      username: request.headers.get("x-bb-username") || "player",
+      canWrite: request.headers.get("x-bb-can-write") === "1",
+      bucket: 40, lastRefill: Date.now(),
+    });
+    return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+
+  validName(name) {
+    return typeof name === "string" && name.startsWith("☁") &&
+      name.length >= 2 && name.length <= CLOUD_MAX_NAME && !/[\u0000-\u001f\u007f]/.test(name);
+  }
+  validValue(value) {
+    const v = String(value);
+    return v.length <= CLOUD_MAX_VALUE && CLOUD_VALUE_RE.test(v) ? v : null;
+  }
+  takeToken(ws, att) {
+    const now = Date.now();
+    att.bucket = Math.min(40, att.bucket + ((now - att.lastRefill) / 1000) * 20); // 20 writes/sec sustained
+    att.lastRefill = now;
+    if (att.bucket < 1) { ws.serializeAttachment(att); return false; }
+    att.bucket -= 1;
+    ws.serializeAttachment(att);
+    return true;
+  }
+  broadcast(sender, name, value) {
+    const line = JSON.stringify({ method: "set", name, value }) + "\n";
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws === sender) continue;
+      try { ws.send(line); } catch {}
+    }
+  }
+  async sendAll(ws) {
+    const vars = await this.ctx.storage.list({ prefix: "var:" });
+    let out = "";
+    for (const [key, value] of vars) out += JSON.stringify({ method: "set", name: key.slice(4), value }) + "\n";
+    if (out) { try { ws.send(out); } catch {} }
+  }
+
+  async webSocketMessage(ws, message) {
+    const att = ws.deserializeAttachment() || {};
+    const text = typeof message === "string" ? message : new TextDecoder().decode(message);
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (String(msg.project_id ?? att.projectId) !== String(att.projectId)) continue;
+      if (msg.method === "handshake") { await this.sendAll(ws); continue; }
+      if (!att.canWrite) continue; // anonymous visitors are read-only
+      if (!this.takeToken(ws, att)) continue; // rate limited: drop, stay connected
+      if (msg.method === "set" || msg.method === "create") {
+        if (!this.validName(msg.name)) continue;
+        const value = this.validValue(msg.value ?? "0");
+        if (value === null) continue;
+        const key = "var:" + msg.name;
+        const existing = await this.ctx.storage.get(key);
+        if (existing === undefined) {
+          const vars = await this.ctx.storage.list({ prefix: "var:" });
+          if (vars.size >= CLOUD_MAX_VARS) continue;
+          if (msg.method === "create" || existing === undefined) {
+            await this.ctx.storage.put(key, value);
+            this.broadcast(ws, msg.name, value);
+          }
+        } else if (msg.method === "set" && existing !== value) {
+          await this.ctx.storage.put(key, value);
+          this.broadcast(ws, msg.name, value);
+        }
+      } else if (msg.method === "rename") {
+        if (!this.validName(msg.name) || !this.validName(msg.new_name)) continue;
+        const value = await this.ctx.storage.get("var:" + msg.name);
+        if (value === undefined) continue;
+        await this.ctx.storage.delete("var:" + msg.name);
+        await this.ctx.storage.put("var:" + msg.new_name, value);
+        this.broadcast(ws, msg.new_name, value);
+      } else if (msg.method === "delete") {
+        if (!this.validName(msg.name)) continue;
+        await this.ctx.storage.delete("var:" + msg.name);
+      }
+    }
+  }
+  async webSocketClose(ws) { try { ws.close(); } catch {} }
+  async webSocketError(ws) { try { ws.close(); } catch {} }
 }

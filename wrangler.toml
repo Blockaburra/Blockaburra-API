@@ -26,3 +26,13 @@ HOME_ORIGIN = "https://blockaburra.pages.dev"
 binding = "DB"
 database_name = "blockaburra"
 database_id = "00933e23-5c77-4243-b3ce-90cdc40e3496"
+
+# Cloud variables: one SQLite-backed Durable Object per project
+# (free-plan eligible). Values persist in DO storage and broadcast live.
+[[durable_objects.bindings]]
+name = "CLOUD"
+class_name = "CloudVariables"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["CloudVariables"]
