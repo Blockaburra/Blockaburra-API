@@ -2321,12 +2321,15 @@ async function v1MessageCount(request, env, url, cors) {
   const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM user_notifications WHERE user_id=?").bind(user.id).first();
   return json({ count: r.n }, 200, cors);
 }
+async function unreadNotificationCount(env, userId) {
+  await ensureSupportTables(env);
+  const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM user_notifications WHERE user_id=? AND is_read=0").bind(userId).first();
+  return r ? r.n : 0;
+}
 async function v1UnreadMessageCount(request, env, url, cors) {
   const user = await currentUser(request, env);
   if (!user || user.access_project_id) return json({ count: 0 }, 200, cors);
-  await ensureSupportTables(env);
-  const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM user_notifications WHERE user_id=? AND is_read=0").bind(user.id).first();
-  return json({ count: r.n }, 200, cors);
+  return json({ count: await unreadNotificationCount(env, user.id) }, 200, cors);
 }
 async function v1MarkMessageRead(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors); if (error) return error;
@@ -2334,13 +2337,13 @@ async function v1MarkMessageRead(request, env, url, cors) {
   await ensureSupportTables(env);
   await env.DB.prepare("UPDATE user_notifications SET is_read=1 WHERE id=? AND user_id=?")
     .bind(Number(body && (body.messageID ?? body.id)), user.id).run();
-  return json({ ok: true }, 200, cors);
+  return json({ ok: true, unreadCount: await unreadNotificationCount(env, user.id) }, 200, cors);
 }
 async function v1MarkAllMessagesRead(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors); if (error) return error;
   await ensureSupportTables(env);
   await env.DB.prepare("UPDATE user_notifications SET is_read=1 WHERE user_id=?").bind(user.id).run();
-  return json({ ok: true }, 200, cors);
+  return json({ ok: true, unreadCount: await unreadNotificationCount(env, user.id) }, 200, cors);
 }
 
 // ----- support threads: user <-> staff only, never user <-> user -----
@@ -2418,11 +2421,16 @@ async function v1SupportGet(request, env, url, cors) {
   const { user, error } = await requireUser(request, env, cors); if (error) return error;
   const t = await loadSupportThread(env, user, Number(url.searchParams.get("id")));
   if (!t) return json({ error: "ThreadNotFound" }, 404, cors);
+  // Opening a support thread reads it: clear this user's notifications for
+  // the thread so the unread badge drops immediately and stays down.
+  await env.DB.prepare(
+    "UPDATE user_notifications SET is_read=1 WHERE user_id=? AND is_read=0 AND CAST(json_extract(payload_json, '$.threadId') AS INTEGER)=?")
+    .bind(user.id, t.id).run();
   const { results } = await env.DB.prepare(
     `SELECT m.*, u.username AS sender_name FROM support_messages m
      JOIN users u ON u.id=m.sender_id WHERE m.thread_id=? ORDER BY m.id`)
     .bind(t.id).all();
-  return json({ thread: supportThreadShape(t), messages: results.map(m => ({
+  return json({ thread: supportThreadShape(t), unreadCount: await unreadNotificationCount(env, user.id), messages: results.map(m => ({
     id: m.id, senderId: m.sender_id, senderName: m.sender_name,
     isStaff: Boolean(m.is_staff), body: m.body, created_at: m.created_at })) }, 200, cors);
 }
